@@ -877,6 +877,7 @@ const KNOWN_AGENTS: &[(&str, &str, &str)] = &[
     ("vscode", "VS Code", "vscode"),
     ("grok", "Grok Code", "grok"),
     ("grok-build", "Grok Build", "grok-build"),
+    ("antigravity", "Antigravity", "antigravity"),
 ];
 
 fn agent_candidate_paths(id: &str, home: Option<&Path>, cwd: Option<&Path>) -> Vec<PathBuf> {
@@ -3358,7 +3359,7 @@ mod tests {
 
         let ag = handle_console_request(&state, &mk("GET", "/api/agents", None, ""));
         assert_eq!(ag.status, 200);
-        for id in ["claude-code", "claude-desktop", "codex", "openclaw", "vscode", "grok"] {
+        for id in ["claude-code", "claude-desktop", "codex", "openclaw", "vscode", "grok", "antigravity"] {
             assert!(ag.body.contains(&format!(r#""id":"{id}""#)));
         }
         assert!(ag.body.contains(r#""exists":true,"protected":false,"server_count":1,"exposed_count":1"#));

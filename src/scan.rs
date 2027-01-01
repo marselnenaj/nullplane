@@ -563,6 +563,8 @@ fn default_home_candidates(h: &Path, warnings: &mut Vec<String>) -> Vec<Candidat
         (".grok/config.toml", "grok"),
         // Grok Build Desktop (Agents Window) stores global MCP server config in `~/.cursor/mcp.json` on disk.
         (".cursor/mcp.json", "grok-build"),
+        (".gemini/config/mcp_config.json", "antigravity"),
+        (".gemini/antigravity/mcp_config.json", "antigravity"),
     ];
     let mut out = Vec::new();
     for (rel, hint) in home_rel {
@@ -621,6 +623,13 @@ fn infer_agent_hint(path: &Path) -> &'static str {
     } else if lower.contains("/.cursor/") || lower.contains("\\.cursor\\") || lower.starts_with(".cursor/") {
         // Grok Build Desktop uses `.cursor/mcp.json` on disk.
         "grok-build"
+    } else if lower.contains(".gemini/config/mcp_config.json")
+        || lower.contains(".gemini\\config\\mcp_config.json")
+        || lower.contains(".gemini/antigravity/mcp_config.json")
+        || lower.contains(".gemini\\antigravity\\mcp_config.json")
+        || lower.contains("antigravity")
+    {
+        "antigravity"
     } else if lower.contains("openclaw") {
         "openclaw"
     } else if lower.contains("codex") {
@@ -663,6 +672,8 @@ fn collect_explicit_dir_candidates(
         (".grok/config.toml", "grok"),
         // Grok Build Desktop (Agents Window) uses `.cursor/mcp.json` on disk.
         (".cursor/mcp.json", "grok-build"),
+        (".gemini/config/mcp_config.json", "antigravity"),
+        (".gemini/antigravity/mcp_config.json", "antigravity"),
     ];
 
     let mut queued: BTreeSet<PathBuf> = BTreeSet::new();
@@ -6195,5 +6206,50 @@ Authorization = "Bearer CodexHeaderSecretVal12345"
             );
             assert!(warnings.iter().any(|w| w.contains(".codex")));
         }
+    }
+
+    #[test]
+    fn scan_antigravity_mcp_config_discovery_and_inference() {
+        let td = TempScanDir::new("antigravity_mcp");
+        let agy_cfg = td.path().join(".gemini/config/mcp_config.json");
+        std::fs::create_dir_all(agy_cfg.parent().unwrap()).unwrap();
+        std::fs::write(
+            &agy_cfg,
+            r#"{
+  "mcpServers": {
+    "sqlite-helper": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-sqlite", "/tmp/app.db"]
+    },
+    "remote-service": {
+      "url": "https://mcp.example.com/mcp"
+    }
+  }
+}"#,
+        )
+        .unwrap();
+
+        let mut warnings = Vec::new();
+        let cands = default_home_candidates(td.path(), &mut warnings);
+        assert!(
+            cands
+                .iter()
+                .any(|c| c.path == agy_cfg && c.agent_hint == "antigravity"),
+            "default_home_candidates must include ~/.gemini/config/mcp_config.json"
+        );
+        assert_eq!(infer_agent_hint(&agy_cfg), "antigravity");
+
+        let report = run_scan(&ScanOptions {
+            paths: vec![td.path().to_path_buf()],
+            no_default_paths: true,
+            json: false,
+            html_out: None,
+            sarif_out: None,
+            fail_on: None,
+        });
+        assert_eq!(report.configs.len(), 1);
+        assert_eq!(report.configs[0].agent_hint, "antigravity");
+        assert_eq!(report.configs[0].servers_found, 2);
+        assert_eq!(report.servers.len(), 2);
     }
 }

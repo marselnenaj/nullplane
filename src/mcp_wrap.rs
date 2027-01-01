@@ -436,6 +436,7 @@ pub enum InitAgent {
     GrokBuild,
     OpenClaw,
     Vscode,
+    Antigravity,
 }
 
 impl InitAgent {
@@ -447,6 +448,7 @@ impl InitAgent {
         Self::Vscode,
         Self::Grok,
         Self::GrokBuild,
+        Self::Antigravity,
     ];
 
     pub fn parse(raw: &str) -> Result<Self, String> {
@@ -458,8 +460,9 @@ impl InitAgent {
             "grok-build" => Ok(Self::GrokBuild),
             "openclaw" => Ok(Self::OpenClaw),
             "vscode" | "vs-code" => Ok(Self::Vscode),
+            "antigravity" | "agy" => Ok(Self::Antigravity),
             other => Err(format!(
-                "unsupported agent target '{other}' (expected one of: claude-code, claude-desktop, codex, grok, grok-build, openclaw, vscode)"
+                "unsupported agent target '{other}' (expected one of: claude-code, claude-desktop, codex, grok, grok-build, openclaw, vscode, antigravity)"
             )),
         }
     }
@@ -473,6 +476,7 @@ impl InitAgent {
             Self::GrokBuild => "grok-build",
             Self::OpenClaw => "openclaw",
             Self::Vscode => "vscode",
+            Self::Antigravity => "antigravity",
         }
     }
 
@@ -485,6 +489,7 @@ impl InitAgent {
             Self::GrokBuild => "Grok Build Desktop",
             Self::OpenClaw => "OpenClaw",
             Self::Vscode => "VS Code",
+            Self::Antigravity => "Antigravity",
         }
     }
 
@@ -503,6 +508,7 @@ impl InitAgent {
             Self::GrokBuild => ".cursor/mcp.json",
             Self::OpenClaw => "~/.openclaw/openclaw.json",
             Self::Vscode => ".vscode/mcp.json",
+            Self::Antigravity => "~/.gemini/config/mcp_config.json",
         }
     }
 }
@@ -544,7 +550,7 @@ fn validate_init_path_arg(flag: &str, value: &str) -> Result<(), String> {
 }
 
 pub fn init_usage_line() -> &'static str {
-    "  nullplane init         <claude-code|claude-desktop|codex|grok|grok-build|openclaw|vscode> [--allow-write|--write] [--raw] [--apply[=<path>]] [--policy <rules.conf>] [--audit-log <audit.jsonl>] [--server-name <name>] [-- <cmd> <args...>]"
+    "  nullplane init         <claude-code|claude-desktop|codex|grok|grok-build|openclaw|vscode|antigravity> [--allow-write|--write] [--raw] [--apply[=<path>]] [--policy <rules.conf>] [--audit-log <audit.jsonl>] [--server-name <name>] [-- <cmd> <args...>]"
 }
 
 pub fn protect_usage_line() -> &'static str {
@@ -646,7 +652,7 @@ pub fn parse_init_args(args: &[String]) -> Result<Option<InitConfig>, String> {
     }
 
     let agent = agent_opt.ok_or_else(|| {
-        "init requires a target agent: claude-code, claude-desktop, codex, grok, grok-build, openclaw, or vscode (run 'nullplane init --help' for usage)"
+        "init requires a target agent: claude-code, claude-desktop, codex, grok, grok-build, openclaw, vscode, or antigravity (run 'nullplane init --help' for usage)"
             .to_string()
     })?;
 
@@ -730,7 +736,10 @@ pub fn render_init_config_snippet(cfg: &InitConfig) -> String {
                 quoted_args.join(", "),
             )
         }
-        InitAgent::ClaudeCode | InitAgent::ClaudeDesktop | InitAgent::GrokBuild => {
+        InitAgent::ClaudeCode
+        | InitAgent::ClaudeDesktop
+        | InitAgent::GrokBuild
+        | InitAgent::Antigravity => {
             format!(
                 "{{\n  \"mcpServers\": {{\n    \"{}\": {{\n      \"command\": \"nullplane\",\n      \"args\": [{}]\n    }}\n  }}\n}}\n",
                 escape_json_str(&cfg.server_name),
@@ -1318,7 +1327,8 @@ pub fn apply_init_config(
         | InitAgent::ClaudeDesktop
         | InitAgent::GrokBuild
         | InitAgent::OpenClaw
-        | InitAgent::Vscode => {
+        | InitAgent::Vscode
+        | InitAgent::Antigravity => {
             let wrap_args = build_init_wrap_args(cfg);
             let args_json = JsonValue::Array(wrap_args.into_iter().map(JsonValue::Str).collect());
             let server_obj = if matches!(cfg.agent, InitAgent::OpenClaw | InitAgent::Vscode) {
@@ -1346,7 +1356,10 @@ pub fn apply_init_config(
             };
 
             match cfg.agent {
-                InitAgent::ClaudeCode | InitAgent::ClaudeDesktop | InitAgent::GrokBuild => {
+                InitAgent::ClaudeCode
+        | InitAgent::ClaudeDesktop
+        | InitAgent::GrokBuild
+        | InitAgent::Antigravity => {
                     let servers = ensure_json_subobject(&mut root, "mcpServers")?;
                     upsert_json_object_entry(servers, &cfg.server_name, server_obj);
                 }
@@ -2067,6 +2080,12 @@ pub(crate) fn agent_candidate_paths(
                 cands.push(c.join(".vscode").join("mcp.json"));
             }
         }
+        InitAgent::Antigravity => {
+            if let Some(h) = home {
+                cands.push(h.join(".gemini").join("config").join("mcp_config.json"));
+                cands.push(h.join(".gemini").join("antigravity").join("mcp_config.json"));
+            }
+        }
     }
     let mut deduped: Vec<PathBuf> = Vec::with_capacity(cands.len());
     for p in cands {
@@ -2201,7 +2220,7 @@ pub fn parse_protect_args(args: &[String]) -> Result<Option<ProtectCliConfig>, S
         ProtectTarget::All
     } else {
         let agent = agent_opt.ok_or_else(|| {
-            "protect requires --all or a target agent: claude-code, claude-desktop, codex, grok, grok-build, openclaw, or vscode"
+            "protect requires --all or a target agent: claude-code, claude-desktop, codex, grok, grok-build, openclaw, vscode, or antigravity"
                 .to_string()
         })?;
         ProtectTarget::Single(agent)
@@ -2368,7 +2387,7 @@ pub fn cmd_protect(args: &[String]) -> Result<(), String> {
         );
         println!("Usage:");
         println!("{}", protect_usage_line());
-        println!("Targets: --all, claude-code, claude-desktop, codex, grok (or grok-code), grok-build, openclaw, vscode");
+        println!("Targets: --all, claude-code, claude-desktop, codex, grok (or grok-code), grok-build, openclaw, vscode, antigravity");
         println!("Wraps unwrapped local stdio servers in place with a 0600 .bak backup and atomic write.");
         return Ok(());
     };
@@ -2967,7 +2986,7 @@ pub fn parse_unprotect_args(args: &[String]) -> Result<Option<UnprotectCliConfig
         ProtectTarget::All
     } else {
         let agent = agent_opt.ok_or_else(|| {
-            "unprotect requires --all or a target agent: claude-code, claude-desktop, codex, grok, grok-build, openclaw, or vscode"
+            "unprotect requires --all or a target agent: claude-code, claude-desktop, codex, grok, grok-build, openclaw, vscode, or antigravity"
                 .to_string()
         })?;
         ProtectTarget::Single(agent)
@@ -3139,7 +3158,7 @@ pub fn cmd_unprotect(args: &[String]) -> Result<(), String> {
         );
         println!("Usage:");
         println!("{}", unprotect_usage_line());
-        println!("Targets: --all, claude-code, claude-desktop, codex, grok (or grok-code), grok-build, openclaw, vscode");
+        println!("Targets: --all, claude-code, claude-desktop, codex, grok (or grok-code), grok-build, openclaw, vscode, antigravity");
         println!("Strips nullplane mcp-wrap wrappers cleanly or restores the newest 0600 .bak backup.");
         return Ok(());
     };
@@ -3179,7 +3198,7 @@ pub fn cmd_init(args: &[String]) -> Result<(), String> {
         );
         println!("Usage:");
         println!("{}", init_usage_line());
-        println!("Targets: claude-code, claude-desktop, codex, grok (or grok-code), grok-build, openclaw, vscode");
+        println!("Targets: claude-code, claude-desktop, codex, grok (or grok-code), grok-build, openclaw, vscode, antigravity");
         return Ok(());
     };
     if cfg.apply {
@@ -6302,6 +6321,8 @@ while True:
             ("grok-code", InitAgent::Grok, true),
             ("openclaw", InitAgent::OpenClaw, false),
             ("vscode", InitAgent::Vscode, false),
+            ("antigravity", InitAgent::Antigravity, false),
+            ("agy", InitAgent::Antigravity, false),
         ] {
             let cfg = parse_init_args(&[
                 target.into(),
