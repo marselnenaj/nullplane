@@ -1357,9 +1357,9 @@ pub fn apply_init_config(
 
             match cfg.agent {
                 InitAgent::ClaudeCode
-        | InitAgent::ClaudeDesktop
-        | InitAgent::GrokBuild
-        | InitAgent::Antigravity => {
+                | InitAgent::ClaudeDesktop
+                | InitAgent::GrokBuild
+                | InitAgent::Antigravity => {
                     let servers = ensure_json_subobject(&mut root, "mcpServers")?;
                     upsert_json_object_entry(servers, &cfg.server_name, server_obj);
                 }
@@ -2296,7 +2296,7 @@ pub fn protect_agent_config(cfg: &ProtectConfig) -> Result<ProtectResult, String
     })
 }
 
-/// Scans all 7 supported agent config locations under `home` and `cwd`, rejecting symlinks
+/// Scans all supported agent config locations under `home` and `cwd`, rejecting symlinks
 /// fail-closed, and wraps every discovered unwrapped local stdio MCP server in place.
 pub fn protect_all_agent_configs_in_dirs(
     write: bool,
@@ -2357,7 +2357,7 @@ pub fn protect_all_agent_configs_in_dirs(
     })
 }
 
-/// Scans all 7 default agent configs on disk and wraps every unwrapped local stdio MCP server.
+/// Scans all default agent configs on disk and wraps every unwrapped local stdio MCP server.
 pub fn protect_all_agent_configs(
     write: bool,
     mode: WrapMode,
@@ -7852,5 +7852,117 @@ args = ["ok.js"]
         assert_eq!(detect_dlp_secret("AKIAIOSFODNN7EXAMPLE"), Some("dlp_aws_key"));
         assert_eq!(detect_dlp_secret("sk-proj-1234567890abcdef"), Some("dlp_api_key"));
         assert_eq!(detect_dlp_secret("ghp_1234567890abcdef12345678"), Some("dlp_github_token"));
+    }
+
+    #[test]
+    fn protect_and_unprotect_antigravity_roundtrip() {
+        let base = temp_test_dir("antigravity_rt");
+        let home = base.join("home");
+        let cwd = base.join("cwd");
+        let global_cfg = home.join(".gemini/config/mcp_config.json");
+        let legacy_cfg = home.join(".gemini/antigravity/mcp_config.json");
+        std::fs::create_dir_all(global_cfg.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(legacy_cfg.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+
+        std::fs::write(
+            &global_cfg,
+            r#"{
+  "mcpServers": {
+    "sqlite-helper": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-sqlite", "/tmp/app.db"],
+      "env": { "DB_READONLY": "true" }
+    },
+    "remote-http": {
+      "url": "https://mcp.example.com/mcp"
+    }
+  }
+}
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &legacy_cfg,
+            r#"{
+  "mcpServers": {
+    "local-notes": {
+      "command": "node",
+      "args": ["notes.js"]
+    },
+    "legacy-remote": {
+      "serverUrl": "https://legacy.example.com/mcp"
+    }
+  }
+}
+"#,
+        )
+        .unwrap();
+
+        let prot = protect_all_agent_configs_in_dirs(
+            false,
+            WrapMode::Enforce,
+            &[],
+            None,
+            None,
+            Some(&home),
+            Some(&cwd),
+        )
+        .expect("protect --all succeeds for Antigravity configs");
+        assert_eq!(prot.agents.len(), 2);
+        assert!(prot.agents.iter().all(|a| a.agent == "antigravity"));
+        assert_eq!(prot.total_wrapped, 2);
+        assert_eq!(prot.total_skipped_remote, 2);
+        assert_eq!(prot.backups.len(), 2);
+
+        let wrapped_global =
+            parse_json_strict(&std::fs::read_to_string(&global_cfg).unwrap()).unwrap();
+        let sqlite_srv = wrapped_global
+            .get("mcpServers")
+            .unwrap()
+            .get("sqlite-helper")
+            .unwrap();
+        assert_eq!(
+            sqlite_srv.get("command").and_then(JsonValue::as_str),
+            Some("nullplane")
+        );
+        assert_eq!(
+            sqlite_srv
+                .get("env")
+                .and_then(|e| e.get("DB_READONLY"))
+                .and_then(JsonValue::as_str),
+            Some("true")
+        );
+
+        let unprot = unprotect_all_agent_configs_in_dirs(&[], false, Some(&home), Some(&cwd))
+            .expect("unprotect --all succeeds for Antigravity configs");
+        assert_eq!(unprot.total_unwrapped, 2);
+
+        let restored_global =
+            parse_json_strict(&std::fs::read_to_string(&global_cfg).unwrap()).unwrap();
+        assert_eq!(
+            restored_global
+                .get("mcpServers")
+                .unwrap()
+                .get("sqlite-helper")
+                .unwrap()
+                .get("command")
+                .and_then(JsonValue::as_str),
+            Some("npx")
+        );
+        let restored_legacy =
+            parse_json_strict(&std::fs::read_to_string(&legacy_cfg).unwrap()).unwrap();
+        assert_eq!(
+            restored_legacy
+                .get("mcpServers")
+                .unwrap()
+                .get("local-notes")
+                .unwrap()
+                .get("command")
+                .and_then(JsonValue::as_str),
+            Some("node")
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

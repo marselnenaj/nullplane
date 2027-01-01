@@ -76,7 +76,7 @@ nullplane run --preset strict --allow-host api.stripe.com -- claude
 ### 2. Audit & protect all local MCP configs (`scan` · `protect --all`)
 
 ```sh
-# 3-second offline exposure audit (Claude Code, Claude Desktop, Codex, OpenClaw, Grok, VS Code)
+# 3-second offline exposure audit (Claude Code, Claude Desktop, Codex, OpenClaw, Grok, VS Code, Antigravity)
 nullplane scan
 
 # Wrap all unwrapped local stdio MCP servers across all clients (automatic 0600 .bak backup)

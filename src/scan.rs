@@ -627,7 +627,9 @@ fn infer_agent_hint(path: &Path) -> &'static str {
         || lower.contains(".gemini\\config\\mcp_config.json")
         || lower.contains(".gemini/antigravity/mcp_config.json")
         || lower.contains(".gemini\\antigravity\\mcp_config.json")
-        || lower.contains("antigravity")
+        || lower.ends_with("/mcp_config.json")
+        || lower.ends_with("\\mcp_config.json")
+        || lower == "mcp_config.json"
     {
         "antigravity"
     } else if lower.contains("openclaw") {
@@ -638,6 +640,14 @@ fn infer_agent_hint(path: &Path) -> &'static str {
         "grok"
     } else if lower.ends_with(".toml") {
         "codex"
+    } else if lower.ends_with(".mcp.json")
+        || lower.ends_with(".claude.json")
+        || lower.contains("/.claude/")
+        || lower.contains("\\.claude\\")
+    {
+        "claude-code"
+    } else if lower.contains("antigravity") {
+        "antigravity"
     } else {
         "claude-code"
     }
@@ -6238,6 +6248,27 @@ Authorization = "Bearer CodexHeaderSecretVal12345"
             "default_home_candidates must include ~/.gemini/config/mcp_config.json"
         );
         assert_eq!(infer_agent_hint(&agy_cfg), "antigravity");
+        assert_eq!(
+            infer_agent_hint(Path::new("/home/u/.gemini/antigravity/mcp_config.json")),
+            "antigravity"
+        );
+        assert_eq!(
+            infer_agent_hint(Path::new(r"C:\Users\u\.gemini\config\mcp_config.json")),
+            "antigravity"
+        );
+        assert_eq!(
+            infer_agent_hint(Path::new("/home/u/.gemini/config/plugins/custom/mcp_config.json")),
+            "antigravity"
+        );
+        // Workspace paths containing "antigravity" must not misattribute other agents' configs
+        assert_eq!(
+            infer_agent_hint(Path::new("/home/u/antigravity-demo/.mcp.json")),
+            "claude-code"
+        );
+        assert_eq!(
+            infer_agent_hint(Path::new("/home/u/antigravity-demo/.codex/config.toml")),
+            "codex"
+        );
 
         let report = run_scan(&ScanOptions {
             paths: vec![td.path().to_path_buf()],

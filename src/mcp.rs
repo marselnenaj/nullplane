@@ -1969,7 +1969,8 @@ fn is_self_protection_mutating_fs_tool(tool: &str, sink: crate::camel::SinkClass
 /// (`rules.conf`, `policy.conf`, `audit.jsonl`, `tool-pins.json`, `*.nullplane.*.bak`) or agent
 /// MCP/security configs (`.mcp.json`, `.vscode/mcp.json`, `.cursor/mcp.json`, `.grok/*`,
 /// `.claude/*`, `.claude.json`, `claude_desktop_config.json`, `.codex/config.toml`,
-/// `.openclaw/openclaw.json`, `.config/openclaw/config.json`), AND any Exec/shell/command tool
+/// `.openclaw/openclaw.json`, `.config/openclaw/config.json`, `.gemini/config/mcp_config.json`,
+/// `.gemini/antigravity/mcp_config.json`), AND any Exec/shell/command tool
 /// invoking `nullplane` with teardown/mutating verbs or flags!
 pub fn check_mcp_self_protection(
     method: &str,

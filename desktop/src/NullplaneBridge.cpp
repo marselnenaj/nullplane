@@ -946,7 +946,9 @@ QString NullplaneBridge::normalizeAgentId(const QString &hint, const QString &co
         lowerPath.contains(QStringLiteral(".gemini\\config\\mcp_config.json")) ||
         lowerPath.contains(QStringLiteral(".gemini/antigravity/mcp_config.json")) ||
         lowerPath.contains(QStringLiteral(".gemini\\antigravity\\mcp_config.json")) ||
-        lowerPath.contains(QStringLiteral("antigravity"))) {
+        lowerPath.endsWith(QStringLiteral("/mcp_config.json")) ||
+        lowerPath.endsWith(QStringLiteral("\\mcp_config.json")) ||
+        lowerPath == QStringLiteral("mcp_config.json")) {
         return QStringLiteral("antigravity");
     }
     if (lowerPath.contains(QStringLiteral("openclaw"))) {
@@ -960,6 +962,9 @@ QString NullplaneBridge::normalizeAgentId(const QString &hint, const QString &co
     }
     if (lowerPath.contains(QStringLiteral("claude")) || lowerPath.endsWith(QStringLiteral(".mcp.json"))) {
         return QStringLiteral("claude-code");
+    }
+    if (lowerPath.contains(QStringLiteral("antigravity"))) {
+        return QStringLiteral("antigravity");
     }
     return QStringLiteral("other");
 }
@@ -1360,6 +1365,8 @@ void NullplaneBridge::refreshConfigWatcher() {
         QDir(home).filePath(QStringLiteral(".grok/settings.json")),
         QDir(cwd).filePath(QStringLiteral(".cursor/mcp.json")),
         QDir(home).filePath(QStringLiteral(".cursor/mcp.json")),
+        QDir(home).filePath(QStringLiteral(".gemini/config/mcp_config.json")),
+        QDir(home).filePath(QStringLiteral(".gemini/antigravity/mcp_config.json")),
     };
 
     for (const QVariant &rowVar : m_agentsModel) {
@@ -1392,6 +1399,8 @@ void NullplaneBridge::refreshConfigWatcher() {
         QDir(home).filePath(QStringLiteral(".config/openclaw")),
         QDir(home).filePath(QStringLiteral(".grok")),
         QDir(home).filePath(QStringLiteral(".cursor")),
+        QDir(home).filePath(QStringLiteral(".gemini/config")),
+        QDir(home).filePath(QStringLiteral(".gemini/antigravity")),
         QDir(cwd).filePath(QStringLiteral(".vscode")),
         QDir(cwd).filePath(QStringLiteral(".grok")),
         QDir(cwd).filePath(QStringLiteral(".cursor")),
