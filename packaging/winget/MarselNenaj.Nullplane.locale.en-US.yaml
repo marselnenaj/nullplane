@@ -1,0 +1,28 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
+
+PackageIdentifier: MarselNenaj.Nullplane
+PackageVersion: 0.9.0
+PackageLocale: en-US
+Publisher: Marsel Nenaj
+PublisherUrl: https://nullplane.dev
+PublisherSupportUrl: https://github.com/marselnenaj/nullplane/issues
+PackageName: Nullplane
+PackageUrl: https://nullplane.dev
+License: Apache-2.0
+LicenseUrl: https://github.com/marselnenaj/nullplane/blob/main/LICENSE
+ShortDescription: The local Agent Egress Firewall for AI agents across 7 protocols.
+Description: >-
+  Nullplane is a zero-crate, pure safe Rust local Agent Egress Firewall for AI agents
+  with zero hand-rolled encryption. It enforces deterministic security rules across
+  MCP, PostgreSQL, MySQL, Redis, HTTP/Envoy, Google A2A, and HTTPS CONNECT / TLS-SNI
+  egress in microseconds with zero cloud telemetry.
+Moniker: nullplane
+Tags:
+  - ai-security
+  - firewall
+  - mcp
+  - proxy
+  - security
+ReleaseNotesUrl: https://github.com/marselnenaj/nullplane/releases/tag/v0.9.0
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Nullplane Desktop
+GenericName=Local Agent Egress Firewall
+Comment=Deterministic wire-level runtime firewall and audit viewer for AI coding agents
+Exec=nullplane-desktop
+Icon=nullplane-desktop
+Terminal=false
+Categories=System;Security;Utility;
+Keywords=firewall;mcp;agent;security;audit;nullplane;
+StartupWMClass=nullplane-desktop

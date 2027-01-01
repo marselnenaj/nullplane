@@ -1,0 +1,57 @@
+# Hardened Kubernetes Deployment pairing an AI agent with a Nullplane egress sidecar
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ai-agent-protected
+  labels: { app: ai-agent-protected }
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: ai-agent-protected }
+  template:
+    metadata:
+      labels: { app: ai-agent-protected }
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: nullplane-egress
+          image: ghcr.io/marselnenaj/nullplane:v0.9.0
+          args:
+            - "egress"
+            - "--listen"
+            - "127.0.0.1:8088"
+            - "--mode"
+            - "enforce"
+            - "--allow-domains"
+            - "api.anthropic.com,api.openai.com,registry.npmjs.org"
+            - "--audit-log"
+            - "/var/lib/nullplane/audit.jsonl"
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities: { drop: ["ALL"] }
+          volumeMounts:
+            - { name: nullplane-audit, mountPath: /var/lib/nullplane }
+        - name: ai-agent
+          image: ghcr.io/example/ai-agent:latest
+          env:
+            - { name: HTTPS_PROXY, value: "http://127.0.0.1:8088" }
+            - { name: HTTP_PROXY, value: "http://127.0.0.1:8088" }
+            - { name: NO_PROXY, value: "localhost,127.0.0.1,::1" }
+            - { name: NODE_USE_ENV_PROXY, value: "1" }
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities: { drop: ["ALL"] }
+      volumes:
+        - name: nullplane-audit
+          emptyDir: {}

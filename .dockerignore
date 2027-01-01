@@ -1,0 +1,15 @@
+target/
+.git/
+docs/
+*.jsonl
+*.key
+*.pem
+*.crate
+deploy/
+tests/
+scripts/
+examples/
+.github/
+desktop/
+packaging/
+rust-toolchain.toml

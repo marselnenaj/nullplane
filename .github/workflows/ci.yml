@@ -1,0 +1,241 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  hygiene-and-security-gates:
+    name: Zero-Crate, Zero-Legacy & License Gates
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Zero-Crate Gate (Cargo.lock)
+        run: |
+          if grep -Eq '^[[:space:]]*source[[:space:]]*=' Cargo.lock; then
+            echo "ERROR: External crate source detected in Cargo.lock!" >&2
+            exit 1
+          fi
+          echo "Verified 0 external crates in Cargo.lock."
+
+      - name: Contributor License Agreement (CLA) PR Gate
+        if: github.event_name == 'pull_request' && github.event.pull_request.user.login != 'marselnenaj'
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          set -euo pipefail
+          HAS_CLA=0
+          HAS_DCO=0
+          if printf '%s\n' "${PR_BODY}" | grep -Eq '^[[:space:]]*CLA-Accepted:[[:space:]]*Nullplane-CLA-v1[[:space:]]*$'; then
+            HAS_CLA=1
+          fi
+          if printf '%s\n' "${PR_BODY}" | grep -Eq '^[[:space:]]*Signed-off-by:[[:space:]]*[^<>]+<[^[:space:]<>]+@[^[:space:]<>]+>[[:space:]]*$'; then
+            HAS_DCO=1
+          fi
+          if [[ "${HAS_CLA}" -ne 1 || "${HAS_DCO}" -ne 1 ]]; then
+            echo "ERROR: External pull requests must include both 'Signed-off-by: Name <email>' and 'CLA-Accepted: Nullplane-CLA-v1' in the PR description (see CLA.md)." >&2
+            exit 1
+          fi
+          echo "CLA & DCO sign-off verified (Nullplane-CLA-v1)."
+
+      - name: Zero-Legacy Brand Grep Gate
+        run: |
+          HITS="$(grep -rniE 'ringnull|windsurf' \
+            --exclude-dir=.git \
+            --exclude-dir=target \
+            --exclude='ci.yml' \
+            . \
+            || true)"
+          if [[ -n "${HITS}" ]]; then
+            echo "ERROR: Unexpected legacy brand references found:" >&2
+            echo "${HITS}" >&2
+            exit 1
+          fi
+          CURSOR_HITS="$(grep -rni 'cursor' \
+            --exclude-dir=.git \
+            --exclude-dir=target \
+            --exclude='ci.yml' \
+            . \
+            | grep -vE 'std::io::Cursor|io::Cursor|Cursor::new|\.cursor|cursor:pointer|cursorShape|PointingHandCursor|ArrowCursor|cursor_mtls|pg_cursor|is_fetch_cursor|bad_cursor|AuthCursors|nextCursor|has_next_cursor|\bcursors?\b' \
+            || true)"
+          if [[ -n "${CURSOR_HITS}" ]]; then
+            echo "ERROR: Unexpected legacy editor references found:" >&2
+            echo "${CURSOR_HITS}" >&2
+            exit 1
+          fi
+          echo "Zero-Legacy Grep Gate PASSED."
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: '1.100.1'
+
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@c349c712f997806ce743929b788afd3e427d55a5 # cargo-deny
+
+      - name: Run scripts/check-licenses.sh
+        run: bash scripts/check-licenses.sh
+
+      - name: POSIX Shell Validation & Installer Dry-Run
+        run: |
+          sh -n deploy/install.sh
+          bash -n deploy/install.sh
+          sh deploy/install.sh --dry-run
+
+  test-and-verify:
+    name: Build, Test & Verify (${{ matrix.os }})
+    needs: hygiene-and-security-gates
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: '1.100.1'
+
+      - name: Setup Node.js (for zero-dependency npm wrapper tests)
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+
+      - name: Run Full Offline Test Suite (Debug + Release O(N) Budgets)
+        shell: bash
+        run: |
+          cargo test --offline -j 4
+          cargo test --release --offline -j 4
+
+      - name: Build Release Binary (zero warnings)
+        shell: bash
+        env:
+          RUSTFLAGS: '-D warnings -F unsafe-code'
+        run: cargo build --release --offline -j 4
+
+      - name: Run Doctor, SBOM & Run Dry-Run
+        shell: bash
+        run: |
+          BIN="./target/release/nullplane"
+          if [[ "${RUNNER_OS}" == "Windows" ]]; then
+            BIN="./target/release/nullplane.exe"
+          fi
+          "${BIN}" doctor --policy examples/policy.conf
+          "${BIN}" sbom --format cyclonedx --cargo-lock Cargo.lock > /dev/null
+          "${BIN}" run --dry-run -- echo ok
+
+      - name: Run 20-Second Hijack Demo (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: bash scripts/demo-hijack.sh --bin ./target/release/nullplane
+
+      - name: npm-wrapper-test
+        shell: bash
+        run: |
+          node --test packaging/npm/test/wrapper.test.mjs
+          node packaging/npm/bin/nullplane.mjs --wrapper-dry-run
+
+      - name: PowerShell Installer Syntax & Dry-Run Check (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          pwsh -NoProfile -Command '
+            $ErrorActionPreference = "Stop"
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile(
+              (Resolve-Path "deploy/install.ps1").Path,
+              [ref]$null,
+              [ref]$errors
+            )
+            if ($errors -and $errors.Count -gt 0) {
+              $errors | ForEach-Object { Write-Error $_.ToString() }
+              exit 1
+            }
+            Write-Output "PowerShell AST syntax check PASSED."
+          '
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          pwsh -NoProfile -File deploy/install.ps1 -DryRun
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          pwsh -NoProfile -File deploy/install.ps1 -Version v0.9.0 -Prefix (Join-Path $env:TEMP "nullplane-dryrun-test") -DryRun
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          pwsh -NoProfile -File deploy/install.ps1 -Version "../evil" -DryRun
+          if ($LASTEXITCODE -eq 0) {
+            Write-Error "Expected invalid release tag to fail closed!"
+            exit 1
+          }
+          Write-Output "PowerShell installer dry-run and fail-closed version checks PASSED."
+          exit 0
+
+      - name: Verify crates.io Package Dry-Run (< 1.5 MiB)
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: |
+          # Note: `cargo publish --dry-run --offline` errors in Cargo because `publish` always
+          # queries registry config.json over HTTP; `cargo package --offline --locked` performs
+          # full offline manifest packaging and build verification with zero network calls.
+          cargo package --offline --locked -j 4
+          cargo package --list --offline --locked > /dev/null
+          CRATE_FILE="$(ls -1 target/package/nullplane-*.crate | head -n 1)"
+          CRATE_BYTES="$(wc -c < "${CRATE_FILE}")"
+          echo "Package ${CRATE_FILE}: ${CRATE_BYTES} bytes"
+          if [[ "${CRATE_BYTES}" -ge 1572864 ]]; then
+            echo "ERROR: .crate tarball exceeds 1.5 MiB (${CRATE_BYTES} bytes)!" >&2
+            exit 1
+          fi
+
+  desktop-build:
+    name: Desktop Qt6 Build (Ubuntu)
+    needs: hygiene-and-security-gates
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Qt6 & CMake Toolchain
+        run: |
+          if [[ ! -f desktop/CMakeLists.txt ]]; then
+            echo "desktop/CMakeLists.txt not present; skipping Qt6 installation."
+            exit 0
+          fi
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            qt6-base-dev \
+            qt6-declarative-dev \
+            qt6-svg-dev \
+            qml6-module-qtquick-dialogs \
+            qml6-module-qtquick-controls \
+            qml6-module-qtquick-layouts \
+            qml6-module-qtquick-window \
+            cmake \
+            ninja-build
+
+      - name: Configure, Build & Test Desktop App
+        run: |
+          if [[ ! -f desktop/CMakeLists.txt ]]; then
+            echo "desktop/CMakeLists.txt not present; skipping desktop build."
+            exit 0
+          fi
+          cmake -S desktop -B desktop/build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build desktop/build --parallel 4
+          if [[ -f desktop/build/CTestTestfile.cmake ]]; then
+            QT_QPA_PLATFORM=offscreen ctest --test-dir desktop/build --output-on-failure
+          fi
+
+  docker-build:
+    name: Static Scratch Docker Build
+    needs: hygiene-and-security-gates
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Build FROM scratch Container Image
+        run: docker build -t nullplane:ci-scratch .

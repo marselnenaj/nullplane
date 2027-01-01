@@ -1,0 +1,48 @@
+[package]
+name = "nullplane"
+version = "0.9.0"
+edition = "2024"
+rust-version = "1.85"
+license = "Apache-2.0"
+description = "The local Agent Egress Firewall for AI agents. Enforces deterministic rules across 7 protocols (MCP, PostgreSQL, MySQL, Redis, HTTP/Envoy, A2A, and HTTPS CONNECT / TLS-SNI) in microseconds. Pure safe Rust stdlib, 0 external crates, 0 custom crypto."
+repository = "https://github.com/marselnenaj/nullplane"
+homepage = "https://nullplane.dev"
+documentation = "https://github.com/marselnenaj/nullplane#readme"
+readme = "README.md"
+keywords = ["ai-security", "mcp", "firewall", "proxy", "security"]
+categories = ["network-programming", "command-line-utilities"]
+include = [
+    "/Cargo.toml",
+    "/Cargo.lock",
+    "/LICENSE",
+    "/LICENSES/Apache-2.0.txt",
+    "/NOTICE",
+    "/THIRD_PARTY_NOTICES.md",
+    "/TRADEMARKS.md",
+    "/README.md",
+    "/SECURITY.md",
+    "/src/**/*.rs",
+    "/tests/**/*.rs",
+]
+
+[[bin]]
+name = "nullplane"
+path = "src/main.rs"
+test = false
+
+[features]
+default = []
+
+# Clean-Room IP Policy: ZERO third-party crate dependencies in the security control plane.
+# Eliminates supply-chain CVEs and guarantees instant auditable builds.
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }

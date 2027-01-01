@@ -1,0 +1,9 @@
+/target
+/desktop/build
+/desktop/build-debug
+*.crate
+*.key
+*.jsonl
+.DS_Store
+__pycache__/
+*.pyc

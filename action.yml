@@ -1,0 +1,281 @@
+name: 'Nullplane Agent & MCP Security Scan'
+description: 'Zero-crate static Rust scanner for Grok Build, Claude Code, Claude Desktop, Codex, OpenClaw, and MCP configs (Grade A-F + CI gate).'
+author: 'Nullplane'
+branding:
+  icon: 'shield'
+  color: 'blue'
+
+inputs:
+  path:
+    description: 'File or directory to scan for MCP / AI agent configurations.'
+    required: false
+    default: '.'
+  fail-on:
+    description: 'Fail the check when findings meet or exceed this severity (critical, high, medium, or none).'
+    required: false
+    default: 'high'
+  version:
+    description: 'Nullplane release tag to download (e.g. v0.9.0).'
+    required: false
+    default: 'v0.9.0'
+  html-report:
+    description: 'Optional path to write a self-contained zero-XSS HTML executive report.'
+    required: false
+    default: 'nullplane-scan-report.html'
+  sarif-output:
+    description: 'Optional path to write a SARIF 2.1.0 report for GitHub Code Scanning.'
+    required: false
+    default: ''
+  binary-path:
+    description: 'Optional path to a pre-installed nullplane binary (skips download when set).'
+    required: false
+    default: ''
+
+outputs:
+  grade:
+    description: 'Security grade (A-F) emitted by nullplane scan.'
+    value: ${{ steps.scan.outputs.grade }}
+  score:
+    description: 'Numeric exposure score (0-100) emitted by nullplane scan.'
+    value: ${{ steps.scan.outputs.score }}
+  findings:
+    description: 'Total findings count.'
+    value: ${{ steps.scan.outputs.findings }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Run Nullplane Scan
+      id: scan
+      shell: bash
+      env:
+        NP_SCAN_PATH: ${{ inputs.path }}
+        NP_FAIL_ON: ${{ inputs.fail-on }}
+        NP_VERSION: ${{ inputs.version }}
+        NP_HTML_REPORT: ${{ inputs.html-report }}
+        NP_SARIF_OUTPUT: ${{ inputs.sarif-output }}
+        NP_BINARY_PATH: ${{ inputs.binary-path }}
+      run: |
+        set -euo pipefail
+
+        TMP_DIR=""
+        JSON_OUT=""
+        cleanup() {
+          [[ -n "${TMP_DIR}" ]] && rm -rf -- "${TMP_DIR}"
+          [[ -n "${JSON_OUT}" ]] && rm -f -- "${JSON_OUT}"
+        }
+        trap cleanup EXIT
+
+        # Validate inputs strictly (prevent flag/option injection)
+        case "${NP_FAIL_ON}" in
+          critical|high|medium|none) ;;
+          *)
+            echo "::error::Invalid fail-on value '${NP_FAIL_ON}'. Expected one of: critical, high, medium, none."
+            exit 1
+            ;;
+        esac
+
+        if [[ ! "${NP_VERSION}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z._-]+)?$ ]]; then
+          echo "::error::Invalid version tag '${NP_VERSION}'."
+          exit 1
+        fi
+
+        if [[ "${NP_SCAN_PATH}" == -* ]]; then
+          echo "::error::Invalid path '${NP_SCAN_PATH}' (must not start with '-')."
+          exit 1
+        fi
+        if [[ -n "${NP_HTML_REPORT}" && "${NP_HTML_REPORT}" == -* ]]; then
+          echo "::error::Invalid html-report path '${NP_HTML_REPORT}' (must not start with '-')."
+          exit 1
+        fi
+        if [[ -n "${NP_SARIF_OUTPUT}" && "${NP_SARIF_OUTPUT}" == -* ]]; then
+          echo "::error::Invalid sarif-output path '${NP_SARIF_OUTPUT}' (must not start with '-')."
+          exit 1
+        fi
+
+        if ! command -v python3 >/dev/null 2>&1; then
+          echo "::error::python3 is required to parse nullplane scan JSON outputs (failing closed)."
+          exit 1
+        fi
+
+        if [[ -n "${NP_BINARY_PATH}" ]]; then
+          BIN="${NP_BINARY_PATH}"
+          if [[ ! -x "${BIN}" ]]; then
+            echo "::error::Provided binary-path '${BIN}' is not executable."
+            exit 1
+          fi
+        else
+          OS="$(uname -s)"
+          ARCH="$(uname -m)"
+          case "${OS}" in
+            Linux)
+              case "${ARCH}" in
+                x86_64|amd64) ASSET="nullplane-linux-x86_64-musl" ;;
+                aarch64|arm64) ASSET="nullplane-linux-aarch64-musl" ;;
+                *)
+                  echo "::error::Unsupported Linux runner architecture '${ARCH}'."
+                  exit 1
+                  ;;
+              esac
+              ;;
+            Darwin)
+              case "${ARCH}" in
+                arm64|aarch64) ASSET="nullplane-darwin-arm64" ;;
+                x86_64|amd64) ASSET="nullplane-darwin-x86_64" ;;
+                *)
+                  echo "::error::Unsupported macOS runner architecture '${ARCH}'."
+                  exit 1
+                  ;;
+              esac
+              ;;
+            MINGW*|MSYS*|CYGWIN*)
+              case "${ARCH}" in
+                x86_64|amd64) ASSET="nullplane-windows-x86_64.exe" ;;
+                *)
+                  echo "::error::Unsupported Windows runner architecture '${ARCH}'."
+                  exit 1
+                  ;;
+              esac
+              ;;
+            *)
+              echo "::error::Unsupported runner OS '${OS}'."
+              exit 1
+              ;;
+          esac
+
+          TMP_DIR="$(mktemp -d)"
+          BASE_URL="https://github.com/marselnenaj/nullplane/releases/download/${NP_VERSION}"
+
+          curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 15 --max-time 120 "${BASE_URL}/${ASSET}" -o "${TMP_DIR}/${ASSET}"
+          curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 15 --max-time 120 "${BASE_URL}/SHA256SUMS" -o "${TMP_DIR}/SHA256SUMS"
+
+          EXPECTED_SHA="$(awk -v target="${ASSET}" '
+            {
+              sub(/\r$/, "", $0)
+              if (NF != 2) next
+              f = $2
+              sub(/^\*/, "", f)
+              if (f == target && length($1) == 64 && $1 ~ /^[0-9a-fA-F]+$/) {
+                count++
+                sha = tolower($1)
+              }
+            }
+            END {
+              if (count == 1) {
+                print sha
+              }
+            }
+          ' "${TMP_DIR}/SHA256SUMS")"
+
+          if [[ -z "${EXPECTED_SHA}" ]]; then
+            echo "::error::Missing valid SHA-256 entry for ${ASSET} in SHA256SUMS (fail-closed)."
+            exit 1
+          fi
+
+          if command -v sha256sum >/dev/null 2>&1; then
+            ACTUAL_SHA="$(sha256sum "${TMP_DIR}/${ASSET}" | awk '{print tolower($1)}')"
+          elif command -v shasum >/dev/null 2>&1; then
+            ACTUAL_SHA="$(shasum -a 256 "${TMP_DIR}/${ASSET}" | awk '{print tolower($1)}')"
+          else
+            echo "::error::Neither sha256sum nor shasum found on runner."
+            exit 1
+          fi
+          if [[ "${ACTUAL_SHA}" != "${EXPECTED_SHA}" ]]; then
+            echo "::error::SHA-256 mismatch for ${ASSET}: expected ${EXPECTED_SHA}, got ${ACTUAL_SHA}"
+            exit 1
+          fi
+
+          chmod 0755 "${TMP_DIR}/${ASSET}"
+          BIN="${TMP_DIR}/${ASSET}"
+        fi
+
+        ARGS=(scan --no-default-paths --path "${NP_SCAN_PATH}")
+        if [[ -n "${NP_HTML_REPORT}" ]]; then
+          ARGS+=(--html "${NP_HTML_REPORT}")
+        fi
+        if [[ -n "${NP_SARIF_OUTPUT}" ]]; then
+          ARGS+=(--sarif "${NP_SARIF_OUTPUT}")
+        fi
+        if [[ "${NP_FAIL_ON}" != "none" ]]; then
+          ARGS+=(--fail-on "${NP_FAIL_ON}")
+        fi
+
+        # Capture JSON report for outputs & GitHub Step Summary
+        JSON_OUT="$(mktemp)"
+        set +e
+        "${BIN}" scan --no-default-paths --path "${NP_SCAN_PATH}" --json > "${JSON_OUT}"
+        JSON_RC=$?
+        set -e
+
+        if [[ "${JSON_RC}" -ne 0 && "${JSON_RC}" -ne 2 ]]; then
+          echo "::error::nullplane scan failed with exit code ${JSON_RC}"
+          exit "${JSON_RC}"
+        fi
+
+        IFS=$'\t' read -r NP_GRADE NP_SCORE NP_FINDINGS NP_CONFIGS NP_WRAPPED NP_SERVERS NP_CRIT NP_HIGH NP_MED < <(
+          python3 - "${JSON_OUT}" <<'PY'
+        import json, sys
+        with open(sys.argv[1], 'r', encoding='utf-8') as f:
+            d = json.load(f)
+        s = d.get('summary', {})
+        grade = str(d.get('grade', '')).strip()
+        score = int(d.get('score', 0))
+        findings = len(d.get('findings', []))
+        configs = int(s.get('configs_scanned', 0))
+        wrapped = int(s.get('mcp_servers_wrapped', 0))
+        servers = int(s.get('mcp_servers_total', 0))
+        crit = int(s.get('critical', 0))
+        high = int(s.get('high', 0))
+        med = int(s.get('medium', 0))
+        print(f"{grade}\t{score}\t{findings}\t{configs}\t{wrapped}\t{servers}\t{crit}\t{high}\t{med}")
+        PY
+        )
+
+        if [[ ! "${NP_GRADE}" =~ ^[A-F]$ ]]; then
+          echo "::error::Unexpected scan grade '${NP_GRADE}' (fail-closed)."
+          exit 1
+        fi
+        if [[ ! "${NP_SCORE}" =~ ^[0-9]+$ || ! "${NP_FINDINGS}" =~ ^[0-9]+$ ]]; then
+          echo "::error::Unexpected numeric scan output (score='${NP_SCORE}', findings='${NP_FINDINGS}')."
+          exit 1
+        fi
+
+        {
+          echo "grade=${NP_GRADE}"
+          echo "score=${NP_SCORE}"
+          echo "findings=${NP_FINDINGS}"
+        } >> "${GITHUB_OUTPUT}"
+
+        sanitize_md_cell() {
+          printf '%s' "$1" | tr '\r\n\t' '   ' | tr -d '`|<>' | tr -cd '[:print:]'
+        }
+
+        if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+          SAFE_SCAN_PATH="$(sanitize_md_cell "${NP_SCAN_PATH}")"
+          SAFE_SARIF_OUTPUT="$(sanitize_md_cell "${NP_SARIF_OUTPUT}")"
+          SAFE_HTML_REPORT="$(sanitize_md_cell "${NP_HTML_REPORT}")"
+          {
+            echo "## Nullplane Security Scan - Grade ${NP_GRADE} (${NP_SCORE}/100)"
+            echo ""
+            echo "| Metric | Value |"
+            echo "| :--- | :--- |"
+            echo "| **Grade / Score** | **Grade ${NP_GRADE}** (\`${NP_SCORE}/100\`) |"
+            echo "| **Scanned Path** | \`${SAFE_SCAN_PATH}\` |"
+            echo "| **Configs Scanned** | \`${NP_CONFIGS}\` |"
+            echo "| **Wrapped / Total MCP Servers** | \`${NP_WRAPPED} / ${NP_SERVERS}\` |"
+            echo "| **Findings (Critical / High / Medium)** | \`${NP_FINDINGS}\` (\`${NP_CRIT}\` critical · \`${NP_HIGH}\` high · \`${NP_MED}\` medium) |"
+            echo "| **CI Gate Threshold** | \`--fail-on ${NP_FAIL_ON}\` |"
+            if [[ -n "${NP_SARIF_OUTPUT}" ]]; then
+              echo "| **SARIF 2.1.0 Report** | \`${SAFE_SARIF_OUTPUT}\` |"
+            fi
+            if [[ -n "${NP_HTML_REPORT}" ]]; then
+              echo "| **HTML Risk Report** | \`${SAFE_HTML_REPORT}\` |"
+            fi
+            echo ""
+            echo "**Fix locally:** \`nullplane protect claude-code\` or \`nullplane init claude-code --apply -- npx -y @modelcontextprotocol/server-filesystem@0.6.2 .\` or \`nullplane mcp-wrap --readonly --camel-mode balanced -- <cmd>\`"
+          } >> "${GITHUB_STEP_SUMMARY}"
+        fi
+
+        # Run human-readable scan + HTML/SARIF report + CI gate exit status
+        # (No `exec` so the EXIT cleanup trap always removes TMP_DIR and JSON_OUT.)
+        "${BIN}" "${ARGS[@]}"

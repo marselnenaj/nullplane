@@ -1,0 +1,38 @@
+# Nullplane Clean-Room IP & Zero-External-Crate Gate (enforced via `cargo deny check`)
+# Policy: ZERO external third-party crates allowed in the `#![forbid(unsafe_code)]` control plane.
+# `Apache-2.0` is scoped strictly to the `nullplane` package itself via `[licenses.exceptions]`;
+# global `[licenses.allow] = []`, `[bans.allow-workspace] = true` + `allow = []`, and empty
+# `[sources]` lists fail closed on ANY third-party registry or Git crate (including external AGPL/GPL/MPL).
+
+[graph]
+all-features = true
+no-default-features = false
+
+[advisories]
+version = 2
+ignore = []
+
+[licenses]
+version = 2
+confidence-threshold = 0.9
+# Deny ALL external crate licenses by default (zero third-party crates policy).
+allow = []
+# Scope `Apache-2.0` strictly to the in-tree `nullplane` package.
+exceptions = [
+    { allow = ["Apache-2.0"], crate = "nullplane" },
+]
+
+[bans]
+multiple-versions = "deny"
+wildcards = "deny"
+allow-wildcard-paths = true
+highlight = "all"
+# Workspace-only allowlist: any non-workspace dependency is rejected fail-closed.
+allow-workspace = true
+allow = []
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = []
+allow-git = []

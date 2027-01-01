@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="56" height="56" fill="none">
+  <defs>
+    <clipPath id="np-top-dark"><rect x="0" y="0" width="64" height="30.5"/></clipPath>
+    <clipPath id="np-bot-dark"><rect x="0" y="33.5" width="64" height="30.5"/></clipPath>
+  </defs>
+  <g transform="translate(-2.4 0)" clip-path="url(#np-top-dark)">
+    <circle cx="32" cy="32" r="24" fill="#f5f6fa"/>
+  </g>
+  <g transform="translate(2.4 0)" clip-path="url(#np-bot-dark)">
+    <circle cx="32" cy="32" r="24" fill="#4f73ff"/>
+  </g>
+</svg>

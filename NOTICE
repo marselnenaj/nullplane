@@ -1,0 +1,46 @@
+Nullplane - The local firewall for AI agents
+Copyright (c) 2025-2027 Marsel Nenaj (Nullplane)
+
+Nullplane Open Core is licensed under the Apache License, Version 2.0
+(Apache-2.0) - see LICENSE and LICENSES/Apache-2.0.txt.
+
+This NOTICE file is provided for informational purposes pursuant to Apache-2.0
+Section 4(d) and does not modify, restrict, or append terms to LICENSE.
+
+================================================================================
+1. ZERO THIRD-PARTY RUST CRATES & STATIC MUSL CONTAINER BUILD
+================================================================================
+
+The Nullplane Rust codebase (src/, tests/, Cargo.toml, Cargo.lock) depends on
+ZERO third-party crates from crates.io, Git, or external registries. It builds
+strictly against the Rust standard library (`std`) with `#![forbid(unsafe_code)]`,
+verified continuously via deny.toml and scripts/check-licenses.sh.
+
+Static Linux binaries and container images built via `Dockerfile` (`FROM scratch`)
+statically link `musl libc` (MIT License, Copyright (c) 2005-2020 Rich Felker,
+et al.) from the pinned Rust musl toolchain and include
+`/usr/share/licenses/nullplane/`. Because Nullplane intentionally ships zero
+built-in TLS/encryption and delegates external TLS to Envoy, Caddy, Nginx,
+HAProxy, or WireGuard, no CA certificate bundle is packaged in the container
+image. The verbatim musl libc MIT copyright and permission notice is reproduced
+in THIRD_PARTY_NOTICES.md.
+
+================================================================================
+2. BUNDLED FONTS (SIL OPEN FONT LICENSE 1.1)
+================================================================================
+
+Nullplane Desktop (`desktop/`) and project assets include font software under
+the SIL Open Font License, Version 1.1 (LICENSES/OFL-1.1.txt):
+- Geist and Geist Mono: Copyright (c) Vercel Inc. and Basement.studio
+- Nullplane Display (derived from Inter): Original Copyright (c) 2016 The Inter
+  Project Authors; Modifications Copyright (c) 2026 Marsel Nenaj (Nullplane)
+
+================================================================================
+3. DYNAMICALLY LINKED QT 6 LIBRARIES (GNU LGPLv3)
+================================================================================
+
+The optional Nullplane Desktop companion (`desktop/`) dynamically links Qt 6
+libraries (Copyright (c) The Qt Company Ltd.) under the GNU Lesser General
+Public License, Version 3.0 (LICENSES/LGPL-3.0-only.txt and
+LICENSES/GPL-3.0-only.txt). Relinking rights and the Qt 6 corresponding source
+offer are detailed in THIRD_PARTY_NOTICES.md.

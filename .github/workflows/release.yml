@@ -1,0 +1,529 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  preflight:
+    name: Tag-Manifest Parity & Release Test Pre-Flight
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Zero-Crate & Tag-vs-Manifest Parity Check
+        shell: bash
+        run: |
+          set -euo pipefail
+          if grep -Eq '^[[:space:]]*source[[:space:]]*=' Cargo.lock; then
+            echo "ERROR: External crate source detected in Cargo.lock!" >&2
+            exit 1
+          fi
+          TAG="${GITHUB_REF_NAME}"
+          TAG_VER="${TAG#v}"
+          CARGO_VER="$(awk -F'"' '/^version = /{print $2; exit}' Cargo.toml)"
+          NPM_VER="$(python3 -c 'import json; print(json.load(open("packaging/npm/package.json"))["version"])')"
+          CMAKE_VER="$(awk '/^[[:space:]]*VERSION[[:space:]]+[0-9]/{print $2; exit}' desktop/CMakeLists.txt)"
+          INSTALL_SH_VER="$(sed -nE 's/^VERSION="\$\{NULLPLANE_VERSION:-v([^}]+)\}"/\1/p' deploy/install.sh | head -n1)"
+          INSTALL_PS1_VER="$(sed -nE 's/.*else \{ "v([^"]+)" \}\).*/\1/p' deploy/install.ps1 | head -n1)"
+          ACTION_VER="$(sed -nE "s/^[[:space:]]*default:[[:space:]]*'v([^']+)'/\1/p" action.yml | head -n1)"
+          BREW_VER="$(awk -F'"' '/^[[:space:]]*version "/{print $2; exit}' packaging/homebrew/nullplane.rb)"
+          WINGET_V1="$(awk '/^PackageVersion:/{print $2; exit}' packaging/winget/MarselNenaj.Nullplane.yaml)"
+          WINGET_V2="$(awk '/^PackageVersion:/{print $2; exit}' packaging/winget/MarselNenaj.Nullplane.installer.yaml)"
+          WINGET_V3="$(awk '/^PackageVersion:/{print $2; exit}' packaging/winget/MarselNenaj.Nullplane.locale.en-US.yaml)"
+          for pair in \
+            "Cargo.toml:${CARGO_VER}" \
+            "packaging/npm/package.json:${NPM_VER}" \
+            "desktop/CMakeLists.txt:${CMAKE_VER}" \
+            "deploy/install.sh:${INSTALL_SH_VER}" \
+            "deploy/install.ps1:${INSTALL_PS1_VER}" \
+            "action.yml:${ACTION_VER}" \
+            "packaging/homebrew/nullplane.rb:${BREW_VER}" \
+            "winget-version:${WINGET_V1}" \
+            "winget-installer:${WINGET_V2}" \
+            "winget-locale:${WINGET_V3}"; do
+            NAME="${pair%%:*}"
+            VAL="${pair#*:}"
+            if [[ "${TAG_VER}" != "${VAL}" ]]; then
+              echo "ERROR: Release tag '${TAG}' does not match ${NAME} version '${VAL}'!" >&2
+              exit 1
+            fi
+          done
+          echo "Verified tag '${TAG}' matches all 10 release manifests (${TAG_VER})."
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: '1.100.1'
+
+      - name: Release Test Suite Pre-Flight
+        shell: bash
+        run: cargo test --release --offline -j 4
+
+  build-assets:
+    name: Build ${{ matrix.asset }}
+    needs: preflight
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            asset: nullplane-linux-x86_64-musl
+            is_musl: true
+            is_windows: false
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            asset: nullplane-linux-aarch64-musl
+            is_musl: true
+            is_windows: false
+          - os: macos-14
+            target: aarch64-apple-darwin
+            asset: nullplane-darwin-arm64
+            is_musl: false
+            is_windows: false
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            asset: nullplane-darwin-x86_64
+            is_musl: false
+            is_windows: false
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            asset: nullplane-windows-x86_64.exe
+            is_musl: false
+            is_windows: true
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Zero-Crate Gate
+        shell: bash
+        run: |
+          if grep -Eq '^[[:space:]]*source[[:space:]]*=' Cargo.lock; then
+            echo "ERROR: External crate source detected in Cargo.lock!" >&2
+            exit 1
+          fi
+
+      - name: Install Rust toolchain (${{ matrix.target }})
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: '1.100.1'
+          targets: ${{ matrix.target }}
+
+      - name: Build Static Release Binary
+        shell: bash
+        env:
+          RUSTFLAGS: ${{ (matrix.is_musl || matrix.is_windows) && '-C target-feature=+crt-static -F unsafe-code' || '-F unsafe-code' }}
+        run: |
+          cargo build --release --offline --locked --target ${{ matrix.target }} -j 4
+          mkdir -p dist
+          if [[ "${{ matrix.is_windows }}" == "true" ]]; then
+            cp "target/${{ matrix.target }}/release/nullplane.exe" "dist/${{ matrix.asset }}"
+          else
+            cp "target/${{ matrix.target }}/release/nullplane" "dist/${{ matrix.asset }}"
+            chmod 0755 "dist/${{ matrix.asset }}"
+          fi
+
+      - name: Verify Static Musl ELF (no PT_INTERP)
+        if: matrix.is_musl
+        shell: bash
+        run: |
+          if readelf -l "dist/${{ matrix.asset }}" | grep -q 'INTERP'; then
+            echo "ERROR: dist/${{ matrix.asset }} is dynamically linked (PT_INTERP found)!" >&2
+            exit 1
+          fi
+          echo "Verified static musl ELF: dist/${{ matrix.asset }}"
+
+      - name: Smoke Test Native Binary
+        shell: bash
+        run: |
+          "dist/${{ matrix.asset }}" --version
+          "dist/${{ matrix.asset }}" doctor --policy examples/policy.conf
+
+      - name: Generate CycloneDX & SPDX SBOMs (x86_64 musl runner)
+        if: matrix.asset == 'nullplane-linux-x86_64-musl'
+        shell: bash
+        run: |
+          "dist/${{ matrix.asset }}" sbom --format cyclonedx --cargo-lock Cargo.lock -o dist/nullplane-sbom.cdx.json
+          "dist/${{ matrix.asset }}" sbom --format spdx --cargo-lock Cargo.lock -o dist/nullplane-sbom.spdx.json
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-${{ matrix.asset }}
+          path: dist/*
+
+  build-desktop-windows:
+    name: Build Windows Desktop Installer (.exe)
+    needs: [preflight, build-assets]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Download Windows CLI Binary
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-nullplane-windows-x86_64.exe
+          path: cli-win64
+
+      - name: Install Qt 6 (Dynamically Linked LGPLv3)
+        uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4
+        with:
+          version: '6.8.2'
+          host: 'windows'
+          target: 'desktop'
+          arch: 'win64_msvc2022_64'
+
+      - name: Configure & Build Nullplane Desktop (Windows x64)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cmake -S desktop -B desktop/build -G "Visual Studio 17 2022" -A x64 "-DCMAKE_PREFIX_PATH=$env:QT_ROOT_DIR"
+          cmake --build desktop/build --config Release --parallel 4
+
+      - name: Stage Dynamically Linked Qt6 Bundle & Build Inno Setup .exe
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $TagVer = $env:GITHUB_REF_NAME.TrimStart('v')
+          $Stage = "desktop\packaging\stage-win64"
+          New-Item -ItemType Directory -Force -Path "$Stage\bin", "$Stage\LICENSES" | Out-Null
+          Copy-Item "desktop\build\Release\nullplane-desktop.exe" "$Stage\nullplane-desktop.exe"
+          Copy-Item "cli-win64\nullplane-windows-x86_64.exe" "$Stage\bin\nullplane.exe"
+          Copy-Item "LICENSE" "$Stage\LICENSE"
+          Copy-Item "NOTICE" "$Stage\NOTICE"
+          Copy-Item "THIRD_PARTY_NOTICES.md" "$Stage\THIRD_PARTY_NOTICES.md"
+          Copy-Item "LICENSES\Apache-2.0.txt" "$Stage\LICENSES\"
+          Copy-Item "LICENSES\OFL-1.1.txt" "$Stage\LICENSES\"
+          Copy-Item "LICENSES\LGPL-3.0-only.txt" "$Stage\LICENSES\"
+          Copy-Item "LICENSES\GPL-3.0-only.txt" "$Stage\LICENSES\"
+          windeployqt --release --no-translations --qmldir desktop\qml "$Stage\nullplane-desktop.exe"
+          if (-not (Get-Command iscc -ErrorAction SilentlyContinue)) {
+            $InnoDir = "C:\Program Files (x86)\Inno Setup 6"
+            if (Test-Path "$InnoDir\ISCC.exe") {
+              $env:PATH = "$InnoDir;$env:PATH"
+            } else {
+              throw "Inno Setup compiler (iscc) not found in PATH or $InnoDir."
+            }
+          }
+          # SignPath Foundation Code Signing Hook (see docs/CODE_SIGNING_POLICY.md):
+          # Once SignPath Foundation enrollment is active, submit and replace:
+          #   1. cli-win64\nullplane-windows-x86_64.exe (standalone Windows CLI + staged $Stage\bin\nullplane.exe)
+          #   2. $Stage\nullplane-desktop.exe (BEFORE running iscc so the installed GUI binary is Authenticode-signed)
+          #   Note: Do not re-sign unmodified upstream Qt 6.8.2 LGPLv3 DLLs deployed by windeployqt.
+          iscc "/DAppVersion=$TagVer" "/DStageDir=stage-win64" "desktop\packaging\NullplaneSetup.iss"
+          if (-not (Test-Path "desktop\packaging\dist\Nullplane-Setup-$TagVer-x64.exe")) {
+            throw "Expected Inno Setup installer not produced."
+          }
+          # SignPath Foundation Installer Hook (see docs/CODE_SIGNING_POLICY.md):
+          #   3. Submit desktop\packaging\dist\Nullplane-Setup-$TagVer-x64.exe for final Authenticode signing
+          #      via signpath/github-action-submit-signing-request before uploading the release artifact.
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-desktop-windows
+          path: desktop/packaging/dist/Nullplane-Setup-*-x64.exe
+
+  build-desktop-macos:
+    name: Build Unsigned macOS Desktop App (Apple Silicon arm64)
+    needs: [preflight, build-assets]
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Download macOS arm64 CLI Binary
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-nullplane-darwin-arm64
+          path: cli-darwin-arm64
+
+      - name: Install Qt 6.8.2 (Pinned Official LGPLv3 SDK, Zero Homebrew Runtime Dylibs)
+        uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4
+        with:
+          version: '6.8.2'
+          host: 'mac'
+          target: 'desktop'
+          arch: 'clang_64'
+
+      - name: Ensure Ninja Build Driver (Build-Time Only)
+        shell: bash
+        run: |
+          if ! command -v ninja >/dev/null 2>&1; then
+            brew install ninja
+          fi
+
+      - name: Build Unsigned Nullplane.app Bundle (No Signing Secrets in Build Runner)
+        shell: bash
+        run: |
+          set -euo pipefail
+          QT_PREFIX="${QT_ROOT_DIR}"
+          cmake -S desktop -B desktop/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="${QT_PREFIX}"
+          cmake --build desktop/build --parallel 4
+
+          APP_BUNDLE="desktop/build/nullplane-desktop.app"
+          if [[ ! -d "${APP_BUNDLE}" ]]; then
+            echo "ERROR: Expected macOS .app bundle at ${APP_BUNDLE}" >&2
+            exit 1
+          fi
+          install -m 0755 cli-darwin-arm64/nullplane-darwin-arm64 "${APP_BUNDLE}/Contents/MacOS/nullplane"
+          mkdir -p "${APP_BUNDLE}/Contents/Resources/LICENSES"
+          cp LICENSE NOTICE THIRD_PARTY_NOTICES.md "${APP_BUNDLE}/Contents/Resources/"
+          cp LICENSES/Apache-2.0.txt LICENSES/OFL-1.1.txt LICENSES/LGPL-3.0-only.txt LICENSES/GPL-3.0-only.txt "${APP_BUNDLE}/Contents/Resources/LICENSES/"
+          "${QT_PREFIX}/bin/macdeployqt" "${APP_BUNDLE}" -qmldir=desktop/qml -always-overwrite
+
+          mkdir -p dist-macos-unsigned/stage
+          cp -R "${APP_BUNDLE}" "dist-macos-unsigned/stage/Nullplane.app"
+          # Preserve all Qt .framework symlinks and executable bits across GitHub artifact transfer
+          tar -czf dist-macos-unsigned/Nullplane-unsigned-arm64.tar.gz -C dist-macos-unsigned/stage Nullplane.app
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: unsigned-macos-app
+          path: dist-macos-unsigned/Nullplane-unsigned-arm64.tar.gz
+          retention-days: 1
+
+  sign-desktop-macos:
+    name: Sign, Notarize & Package macOS .dmg (Isolated Signing Runner)
+    needs: [build-desktop-macos]
+    environment: release
+    runs-on: macos-14
+    steps:
+      - name: Checkout Trusted Entitlements Only
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          sparse-checkout: desktop/packaging/entitlements.plist
+          persist-credentials: false
+
+      - name: Download Unsigned macOS App Archive
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: unsigned-macos-app
+          path: unsigned-in
+
+      - name: Inside-Out Sign, Notarize & Create Apple Silicon arm64 .dmg
+        shell: bash
+        env:
+          APPLE_CERTIFICATE_P12_B64: ${{ secrets.APPLE_CERTIFICATE_P12_B64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_NOTARY_APPLE_ID: ${{ secrets.APPLE_NOTARY_APPLE_ID }}
+          APPLE_NOTARY_TEAM_ID: ${{ secrets.APPLE_NOTARY_TEAM_ID }}
+          APPLE_NOTARY_PASSWORD: ${{ secrets.APPLE_NOTARY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          mkdir -p dist-macos/dmg-root
+          tar -xzf unsigned-in/Nullplane-unsigned-arm64.tar.gz -C dist-macos/dmg-root
+          SIGNED_APP="dist-macos/dmg-root/Nullplane.app"
+          ln -s /Applications "dist-macos/dmg-root/Applications"
+
+          KEYCHAIN_PATH=""
+          cleanup_keychain() {
+            rm -f "${RUNNER_TEMP}/cert.p12" "${RUNNER_TEMP}/Nullplane-app.zip"
+            if [[ -n "${KEYCHAIN_PATH}" && -f "${KEYCHAIN_PATH}" ]]; then
+              security delete-keychain "${KEYCHAIN_PATH}" >/dev/null 2>&1 || true
+            fi
+          }
+          trap cleanup_keychain EXIT
+
+          if [[ -n "${APPLE_CERTIFICATE_P12_B64:-}" && -n "${APPLE_SIGNING_IDENTITY:-}" ]]; then
+            KEYCHAIN_PATH="${RUNNER_TEMP}/np-signing.keychain-db"
+            KEYCHAIN_PASS="$(openssl rand -hex 24)"
+            echo "${APPLE_CERTIFICATE_P12_B64}" | base64 --decode > "${RUNNER_TEMP}/cert.p12"
+            security create-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+            security set-keychain-settings -lut 21600 "${KEYCHAIN_PATH}"
+            security unlock-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+            security import "${RUNNER_TEMP}/cert.p12" -P "${APPLE_CERTIFICATE_PASSWORD}" -A -t cert -f pkcs12 -k "${KEYCHAIN_PATH}"
+            security list-keychain -d user -s "${KEYCHAIN_PATH}"
+            security default-keychain -s "${KEYCHAIN_PATH}"
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+            rm -f "${RUNNER_TEMP}/cert.p12"
+
+            # Strict inside-out codesign (Apple deprecates `codesign --deep` for signing):
+            # 1. Sign all nested dylibs/plugins in Frameworks, PlugIns, and Resources.
+            for dir in "${SIGNED_APP}/Contents/Frameworks" "${SIGNED_APP}/Contents/PlugIns" "${SIGNED_APP}/Contents/Resources"; do
+              if [[ -d "${dir}" ]]; then
+                while IFS= read -r -d '' bin; do
+                  codesign --force --options runtime --timestamp --sign "${APPLE_SIGNING_IDENTITY}" "${bin}"
+                done < <(find "${dir}" -type f \( -name "*.dylib" -o -name "*.so" \) -print0)
+              fi
+            done
+
+            # 2. Sign all bundled Qt .framework directories inside Contents/Frameworks.
+            if [[ -d "${SIGNED_APP}/Contents/Frameworks" ]]; then
+              while IFS= read -r -d '' fw; do
+                codesign --force --options runtime --timestamp --sign "${APPLE_SIGNING_IDENTITY}" "${fw}"
+              done < <(find "${SIGNED_APP}/Contents/Frameworks" -maxdepth 2 -type d -name "*.framework" -print0)
+            fi
+
+            # 3. Sign the embedded Rust CLI binary WITHOUT entitlements.plist (zero JIT required).
+            codesign --force --options runtime --timestamp --sign "${APPLE_SIGNING_IDENTITY}" "${SIGNED_APP}/Contents/MacOS/nullplane"
+
+            # 4. Sign the Qt/QML GUI executable and outer Nullplane.app bundle WITH entitlements.plist (allow-jit for QV4).
+            codesign --force --options runtime --entitlements desktop/packaging/entitlements.plist --timestamp --sign "${APPLE_SIGNING_IDENTITY}" "${SIGNED_APP}/Contents/MacOS/nullplane-desktop"
+            codesign --force --options runtime --entitlements desktop/packaging/entitlements.plist --timestamp --sign "${APPLE_SIGNING_IDENTITY}" "${SIGNED_APP}"
+
+            codesign --verify --deep --strict --verbose=2 "${SIGNED_APP}"
+
+            # 5. Notarize and staple Nullplane.app BEFORE building the .dmg so the packaged .app carries its ticket offline.
+            if [[ -n "${APPLE_NOTARY_APPLE_ID:-}" && -n "${APPLE_NOTARY_TEAM_ID:-}" && -n "${APPLE_NOTARY_PASSWORD:-}" ]]; then
+              ditto -c -k --keepParent "${SIGNED_APP}" "${RUNNER_TEMP}/Nullplane-app.zip"
+              xcrun notarytool submit "${RUNNER_TEMP}/Nullplane-app.zip" --apple-id "${APPLE_NOTARY_APPLE_ID}" --team-id "${APPLE_NOTARY_TEAM_ID}" --password "${APPLE_NOTARY_PASSWORD}" --wait
+              xcrun stapler staple "${SIGNED_APP}"
+              rm -f "${RUNNER_TEMP}/Nullplane-app.zip"
+              codesign --verify --deep --strict --verbose=2 "${SIGNED_APP}"
+              spctl --assess --type execute -vv "${SIGNED_APP}"
+            fi
+          fi
+
+          # Apple Silicon (arm64) disk image (wraps the signed/notarized Nullplane.app when secrets are configured)
+          DMG_OUT="dist-macos/Nullplane-${TAG_VER}-arm64.dmg"
+          hdiutil create -volname "Nullplane ${TAG_VER} (Apple Silicon arm64)" -srcfolder dist-macos/dmg-root -ov -format UDZO "${DMG_OUT}"
+
+          if [[ -n "${APPLE_CERTIFICATE_P12_B64:-}" && -n "${APPLE_SIGNING_IDENTITY:-}" && -n "${APPLE_NOTARY_APPLE_ID:-}" && -n "${APPLE_NOTARY_TEAM_ID:-}" && -n "${APPLE_NOTARY_PASSWORD:-}" ]]; then
+            codesign --force --timestamp --sign "${APPLE_SIGNING_IDENTITY}" "${DMG_OUT}"
+            xcrun notarytool submit "${DMG_OUT}" --apple-id "${APPLE_NOTARY_APPLE_ID}" --team-id "${APPLE_NOTARY_TEAM_ID}" --password "${APPLE_NOTARY_PASSWORD}" --wait
+            xcrun stapler staple "${DMG_OUT}"
+            xcrun stapler validate "${DMG_OUT}"
+          fi
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-desktop-macos
+          path: dist-macos/Nullplane-*-arm64.dmg
+
+  publish-container:
+    name: Build & Push Multi-Arch Scratch Container (GHCR)
+    needs: [preflight]
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up QEMU (arm64 emulation)
+        uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Log in to GitHub Container Registry (GHCR)
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build & Push Static Scratch Image (linux/amd64, linux/arm64)
+        id: push
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ghcr.io/marselnenaj/nullplane:${{ github.ref_name }}
+            ghcr.io/marselnenaj/nullplane:latest
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ github.ref_name }}
+            org.opencontainers.image.revision=${{ github.sha }}
+
+      - name: Attest Container Image Provenance (Sigstore / GHCR)
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-name: ghcr.io/marselnenaj/nullplane
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+
+  publish-release:
+    name: Generate SHA256SUMS, Attest Provenance & Publish GitHub Release
+    needs: [build-assets, build-desktop-windows, sign-desktop-macos, publish-container]
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: release-*
+          path: release-artifacts
+          merge-multiple: true
+
+      - name: Verify All Release Binaries & Generate Canonical SHA256SUMS
+        working-directory: release-artifacts
+        run: |
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          WIN_SETUP="Nullplane-Setup-${TAG_VER}-x64.exe"
+          MAC_DMG="Nullplane-${TAG_VER}-arm64.dmg"
+          for asset in \
+            nullplane-linux-x86_64-musl \
+            nullplane-linux-aarch64-musl \
+            nullplane-darwin-arm64 \
+            nullplane-darwin-x86_64 \
+            nullplane-windows-x86_64.exe \
+            "${WIN_SETUP}" \
+            "${MAC_DMG}" \
+            nullplane-sbom.cdx.json \
+            nullplane-sbom.spdx.json; do
+            if [[ ! -f "${asset}" ]]; then
+              echo "ERROR: Missing expected release artifact '${asset}'!" >&2
+              exit 1
+            fi
+          done
+          LC_ALL=C sha256sum \
+            nullplane-linux-x86_64-musl \
+            nullplane-linux-aarch64-musl \
+            nullplane-darwin-arm64 \
+            nullplane-darwin-x86_64 \
+            nullplane-windows-x86_64.exe \
+            "${WIN_SETUP}" \
+            "${MAC_DMG}" \
+            nullplane-sbom.cdx.json \
+            nullplane-sbom.spdx.json > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Attest Build Provenance (Sigstore / GitHub Artifact Attestations)
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: |
+            release-artifacts/nullplane-linux-x86_64-musl
+            release-artifacts/nullplane-linux-aarch64-musl
+            release-artifacts/nullplane-darwin-arm64
+            release-artifacts/nullplane-darwin-x86_64
+            release-artifacts/nullplane-windows-x86_64.exe
+            release-artifacts/Nullplane-Setup-*-x64.exe
+            release-artifacts/Nullplane-*-arm64.dmg
+            release-artifacts/nullplane-sbom.cdx.json
+            release-artifacts/nullplane-sbom.spdx.json
+            release-artifacts/SHA256SUMS
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          generate_release_notes: true
+          body: |
+            ### Release Artifacts & Verification
+            - **macOS Desktop (`.dmg`):** Apple Silicon (`arm64`) build (`Nullplane-*-arm64.dmg`), dynamically linked against official Qt 6.8.2 (LGPLv3). Standalone macOS CLI binaries are shipped for both Apple Silicon (`nullplane-darwin-arm64`) and Intel (`nullplane-darwin-x86_64`).
+            - **Windows Desktop Installer:** `Nullplane-Setup-*-x64.exe` (x64, dynamically linked against official Qt 6.8.2 LGPLv3). See `docs/CODE_SIGNING_POLICY.md` for SignPath Foundation Windows signing status.
+            - **Container Image (`FROM scratch`, `linux/amd64` + `linux/arm64`):** `ghcr.io/marselnenaj/nullplane:${{ github.ref_name }}` (non-root `65532:65532`, Sigstore attested, Apache-2.0 + static musl MIT only).
+            - **Cryptographic Provenance & SBOMs:** Verify release artifacts with `gh attestation verify <artifact> --owner marselnenaj` and `sha256sum -c SHA256SUMS`. CycloneDX 1.6 and SPDX 2.3 SBOMs are attached.
+            - **Licensing & Third-Party Notices:** Nullplane is licensed under [Apache-2.0](https://github.com/marselnenaj/nullplane/blob/main/LICENSE) ([NOTICE](https://github.com/marselnenaj/nullplane/blob/main/NOTICE), [THIRD_PARTY_NOTICES.md](https://github.com/marselnenaj/nullplane/blob/main/THIRD_PARTY_NOTICES.md) including `musl libc` MIT, Qt 6 GNU LGPLv3 dynamic linking & source offer, and SIL OFL 1.1 fonts).
+          files: |
+            release-artifacts/nullplane-linux-x86_64-musl
+            release-artifacts/nullplane-linux-aarch64-musl
+            release-artifacts/nullplane-darwin-arm64
+            release-artifacts/nullplane-darwin-x86_64
+            release-artifacts/nullplane-windows-x86_64.exe
+            release-artifacts/Nullplane-Setup-*-x64.exe
+            release-artifacts/Nullplane-*-arm64.dmg
+            release-artifacts/nullplane-sbom.cdx.json
+            release-artifacts/nullplane-sbom.spdx.json
+            release-artifacts/SHA256SUMS
