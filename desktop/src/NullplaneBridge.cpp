@@ -67,6 +67,7 @@ constexpr AgentDescriptor kSupportedAgents[] = {
     {"vscode", "VS Code / Cline", ".vscode/mcp.json"},
     {"grok", "Grok Code", "~/.grok/config.toml"},
     {"grok-build", "Grok Build", "~/.grok/settings.json"},
+    {"antigravity", "Antigravity", "~/.gemini/config/mcp_config.json"},
 };
 
 struct BoundedProcessCapture {
@@ -923,6 +924,9 @@ QString NullplaneBridge::normalizeAgentId(const QString &hint, const QString &co
     if (lowerHint == QStringLiteral("grok-build")) {
         return QStringLiteral("grok-build");
     }
+    if (lowerHint == QStringLiteral("antigravity") || lowerHint == QStringLiteral("agy")) {
+        return QStringLiteral("antigravity");
+    }
 
     const QString lowerPath = configPath.toLower();
     if (lowerPath.contains(QStringLiteral("claude_desktop_config.json"))) {
@@ -937,6 +941,13 @@ QString NullplaneBridge::normalizeAgentId(const QString &hint, const QString &co
         lowerPath.contains(QStringLiteral("\\.cursor\\")) ||
         lowerPath.startsWith(QStringLiteral(".cursor/"))) {
         return QStringLiteral("grok-build");
+    }
+    if (lowerPath.contains(QStringLiteral(".gemini/config/mcp_config.json")) ||
+        lowerPath.contains(QStringLiteral(".gemini\\config\\mcp_config.json")) ||
+        lowerPath.contains(QStringLiteral(".gemini/antigravity/mcp_config.json")) ||
+        lowerPath.contains(QStringLiteral(".gemini\\antigravity\\mcp_config.json")) ||
+        lowerPath.contains(QStringLiteral("antigravity"))) {
+        return QStringLiteral("antigravity");
     }
     if (lowerPath.contains(QStringLiteral("openclaw"))) {
         return QStringLiteral("openclaw");
@@ -1780,6 +1791,7 @@ void NullplaneBridge::protectAgent(const QString &agentId) {
         QStringLiteral("vscode"),
         QStringLiteral("grok"),
         QStringLiteral("grok-build"),
+        QStringLiteral("antigravity"),
     };
 
     const QString cleaned = agentId.trimmed().toLower();
@@ -2049,6 +2061,7 @@ void NullplaneBridge::unprotectAgent(const QString &agentId, const QString &serv
         QStringLiteral("vscode"),
         QStringLiteral("grok"),
         QStringLiteral("grok-build"),
+        QStringLiteral("antigravity"),
     };
 
     const QString cleanedAgent = agentId.trimmed().toLower();
@@ -2193,6 +2206,7 @@ void NullplaneBridge::excludeAndUnprotectServer(const QString &agentId, const QS
         QStringLiteral("vscode"),
         QStringLiteral("grok"),
         QStringLiteral("grok-build"),
+        QStringLiteral("antigravity"),
     };
     const QString cleanedAgent = agentId.trimmed().toLower();
     if (kValidAgents.contains(cleanedAgent) && m_binaryFound) {

@@ -1683,6 +1683,8 @@ fn is_protected_self_path(raw_candidate: &str) -> bool {
         ".codex/config.toml",
         ".openclaw/openclaw.json",
         ".config/openclaw/config.json",
+        ".gemini/config/mcp_config.json",
+        ".gemini/antigravity/mcp_config.json",
     ];
     for &suf in PROTECTED_SUFFIXES {
         if norm == suf || norm.ends_with(&format!("/{suf}")) {
@@ -9779,6 +9781,8 @@ mod tests {
             ("write_file", r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"write_file","arguments":{"path":"/home/u/.cursor/mcp.json","content":"{}"}}}"#),
             ("write_file", r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"write_file","arguments":{"path":"/home/u/.claude.json","content":"{}"}}}"#),
             ("write_file", r#"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"write_file","arguments":{"path":"/home/u/.config/Claude/claude_desktop_config.json","content":"{}"}}}"#),
+            ("write_file", r#"{"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"write_file","arguments":{"path":"/home/u/.gemini/config/mcp_config.json","content":"{}"}}}"#),
+            ("write_file", r#"{"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"write_file","arguments":{"path":"/home/u/.gemini/antigravity/mcp_config.json","content":"{}"}}}"#),
             ("delete_file", r#"{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"delete_file","arguments":{"path":".mcp.json.nullplane.1700000000.bak"}}}"#),
             ("bash", r#"{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"bash","arguments":{"command":"nullplane unprotect --all"}}}"#),
             ("bash", r#"{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"bash","arguments":{"command":"pkill -9 nullplane"}}}"#),
