@@ -24,6 +24,22 @@ find_package(Qt6 6.4 REQUIRED COMPONENTS
     Network
 )
 
+# macOS 26+ SDK removed the deprecated Carbon AGL.framework stub referenced by Qt 6.8.x FindWrapOpenGL.
+if(APPLE)
+    foreach(_np_qt_tgt IN ITEMS WrapOpenGL::WrapOpenGL Qt6::Gui Qt6::GuiPrivate Qt6::OpenGL)
+        if(TARGET ${_np_qt_tgt})
+            get_target_property(_np_qt_libs ${_np_qt_tgt} INTERFACE_LINK_LIBRARIES)
+            if(_np_qt_libs)
+                string(REGEX REPLACE "\\$<LINK_ONLY:-framework[ ;]+AGL>" "" _np_qt_libs "${_np_qt_libs}")
+                string(REPLACE "-framework;AGL" "" _np_qt_libs "${_np_qt_libs}")
+                string(REPLACE "-framework AGL" "" _np_qt_libs "${_np_qt_libs}")
+                list(FILTER _np_qt_libs EXCLUDE REGEX "^$|(^|/)AGL(\\.framework)?$")
+                set_target_properties(${_np_qt_tgt} PROPERTIES INTERFACE_LINK_LIBRARIES "${_np_qt_libs}")
+            endif()
+        endif()
+    endforeach()
+endif()
+
 # Guard LGPLv3 dynamic-linking compliance (LGPLv3 Section 4(d)(1))
 get_target_property(_nullplane_qt_core_type Qt6::Core TYPE)
 if(_nullplane_qt_core_type STREQUAL "STATIC_LIBRARY")
