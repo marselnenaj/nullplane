@@ -4,7 +4,7 @@ This document provides informational guidelines regarding the trademarks, trade 
 
 ## 1. Mark Holder & Covered Marks
 
-The names **Nullplane** and **Nullplane OS**, together with the **Horizon-Shear** mark (the dual split-hemisphere icon) and associated project logos and trade dress (collectively, the **Nullplane Marks**), are held by **Marsel Nenaj** (Vienna, Austria) and any successor legal entity holding the Nullplane project intellectual property (the **Mark Holder**).
+The name **Nullplane**, together with the **Horizon-Shear** mark (the dual split-hemisphere icon) and associated project logos and trade dress (collectively, the **Nullplane Marks**), are held by **Marsel Nenaj** (Vienna, Austria) and any successor legal entity holding the Nullplane project intellectual property (the **Mark Holder**).
 
 Under Apache-2.0 Section 6, the open-source license grants copyright and patent rights to the software code only and does not grant permission to use the trade names, trademarks, service marks, or product names of the Mark Holder, except as required for reasonable and customary use in describing the origin of the work and reproducing the content of the [NOTICE](NOTICE) file.
 
@@ -12,7 +12,7 @@ Under Apache-2.0 Section 6, the open-source license grants copyright and patent 
 
 The following uses of the Nullplane Marks are permitted without prior written permission, provided they remain truthful and do not imply official sponsorship, endorsement, or certification by the Mark Holder:
 
-- **Nominative Fair Use:** Truthful reference to Nullplane or Nullplane OS in technical documentation, articles, talks, security research, benchmarks, compatibility statements (for example, "compatible with Nullplane" or "MCP configuration audited by Nullplane"), and community discussions.
+- **Nominative Fair Use:** Truthful reference to Nullplane in technical documentation, articles, talks, security research, benchmarks, compatibility statements (for example, "compatible with Nullplane" or "MCP configuration audited by Nullplane"), and community discussions.
 - **Accurate Attribution & `NOTICE` Reproduction:** Reproducing copyright, attribution, and [NOTICE](NOTICE) text as required by Apache-2.0 Sections 4(c), 4(d), and 6, or stating factually that a derivative project is "based on Nullplane (Apache-2.0)".
 - **Unmodified Distribution Packaging:** Packaging and redistributing unaltered upstream Nullplane releases (including Linux distribution packages, Homebrew formulas, Nix derivations, or container builds) under the name `nullplane`, provided no functional modifications are introduced beyond standard packaging patches and official maintainer endorsement is not implied.
 
@@ -21,7 +21,7 @@ The following uses of the Nullplane Marks are permitted without prior written pe
 To prevent user confusion regarding security provenance and official releases:
 
 - **Modified Forks & Derivative Distributions:** Any modified fork, patched distribution, or derivative security product distributed publicly must adopt a distinct project name, package name, and logo that do not incorporate "Nullplane" as the primary product title or reuse the Horizon-Shear mark.
-- **Commercial Products & Hosted Services:** Commercial software offerings, managed or hosted services, consulting packages, or hardware appliances may not be branded as "Nullplane", "Nullplane Cloud", "Nullplane Enterprise", or "Nullplane OS" without a separate written trademark license from the Mark Holder.
+- **Commercial Products & Hosted Services:** Commercial software offerings, managed or hosted services, consulting packages, or hardware appliances may not be branded as "Nullplane" or imply official endorsement without a separate written trademark license from the Mark Holder.
 - **Domains & Official Handles:** Registering domains, package registry names, or social accounts designed to impersonate official Nullplane project channels is not permitted.
 
 ## 4. Contact

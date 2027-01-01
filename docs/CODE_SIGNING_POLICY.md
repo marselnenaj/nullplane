@@ -8,7 +8,7 @@ Windows Authenticode code signing is prepared for SignPath Foundation open-sourc
 
 This policy governs how official Windows release binaries for **Nullplane** (`https://github.com/marselnenaj/nullplane`) are built, verified, and cryptographically signed.
 
-- **License Scope:** Nullplane Open Core and Nullplane Desktop are open-source software licensed under the **Apache License, Version 2.0 (`Apache-2.0`)** (see [`LICENSE`](../LICENSE), [`NOTICE`](../NOTICE), and [`THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md)).
+- **License Scope:** Nullplane and Nullplane Desktop are open-source software licensed under the **Apache License, Version 2.0 (`Apache-2.0`)** (see [`LICENSE`](../LICENSE), [`NOTICE`](../NOTICE), and [`THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md)).
 - **Zero-Crate Core:** The Rust firewall binary (`nullplane`) compiles strictly offline with `#![forbid(unsafe_code)]` and zero third-party Rust crate dependencies in `Cargo.lock`.
 
 ---
@@ -26,7 +26,7 @@ Nullplane is an independent single-maintainer open-source project governed trans
 ### Pipeline Integrity & Security Controls
 
 - **Reproducible CI-Only Builds & Isolated Signing Jobs:** Release binaries are produced exclusively inside clean, ephemeral GitHub Actions runners from public release tags (`v*`) in `github.com/marselnenaj/nullplane` (`.github/workflows/release.yml`), with all workflow actions pinned to full 40-character commit SHAs. macOS Developer ID signing and notarization run inside a dedicated `sign-desktop-macos` job scoped to the protected `release` environment with zero third-party build actions (`install-qt-action` / `brew`) present in the signing runner. Binaries compiled on developer workstations are never submitted for SignPath Foundation signing.
-- **Account Hardening:** Hardware-backed multi-factor authentication (MFA) is enforced on GitHub and SignPath accounts with commit/tag signing enabled.
+- **Account Hardening:** Hardware-backed multi-factor authentication (MFA) is enforced on GitHub and SignPath accounts.
 - **Cryptographic Attestation & SBOMs:** Every tagged release runs an offline `Cargo.lock` zero-crate check and full release test suite pre-flight, publishes canonical `SHA256SUMS`, generates CycloneDX 1.6 and SPDX 2.3 SBOMs (`nullplane sbom`), and attaches Sigstore/GitHub build provenance attestations (`actions/attest-build-provenance@v2`).
 
 ---

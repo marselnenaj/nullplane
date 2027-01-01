@@ -6,9 +6,9 @@ Thank you for contributing to **Nullplane** (deterministic local Agent Egress Fi
 
 ## 1. Apache-2.0 License & Contributor License Agreement (CLA)
 
-Nullplane Open Core is licensed under the **Apache License, Version 2.0 (`Apache-2.0`)** - see [`LICENSE`](LICENSE).
+Nullplane is licensed under the **Apache License, Version 2.0 (`Apache-2.0`)** - see [`LICENSE`](LICENSE).
 
-To maintain a clean, auditable chain of title across Apache-2.0 open-source releases and commercial team/enterprise editions, contributions submitted to this repository are governed by [`CLA.md`](CLA.md) (`Nullplane-CLA-v1`):
+To maintain a clean, auditable chain of title across Apache-2.0 open-source releases and future project distributions, contributions submitted to this repository are governed by [`CLA.md`](CLA.md) (`Nullplane-CLA-v1`):
 
 - Contributors retain full copyright in their Contributions.
 - Contributors grant the project maintainer a perpetual, worldwide, non-exclusive, royalty-free copyright and patent license under both `Apache-2.0` and commercial license terms.

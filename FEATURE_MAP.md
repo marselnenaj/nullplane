@@ -33,7 +33,6 @@ Single concise map of every protocol, CLI surface, security invariant, and its e
 | **Config Scanner (3s offline, SARIF 2.1.0)** | `nullplane scan` ([src/scan.rs](src/scan.rs)) | `cargo test --offline -j 4 scan` |
 | **Policy Engine & Doctor** | `nullplane doctor --policy examples/policy.conf` ([src/policy_file.rs](src/policy_file.rs), [src/doctor.rs](src/doctor.rs)) | `./target/release/nullplane doctor --policy examples/policy.conf` |
 | **Tamper-Evident SHA-256 Audit Chain** | `nullplane verify-audit <audit.jsonl>` ([src/audit.rs](src/audit.rs)) | `cargo test --offline -j 4 audit` |
-| **Stage-1 Pure-OSS License Gate (`verify-license` fails closed)** | `nullplane verify-license <path.nplic> [--json]` ([src/features.rs](src/features.rs)) | `cargo test --offline -j 4 test_offline_` |
 | **Keyless FIPS 180-4 Hashing & External TLS Offload** | [src/hash.rs](src/hash.rs), [src/transport.rs](src/transport.rs), [tests/hash_and_offload_conformance.rs](tests/hash_and_offload_conformance.rs) | `cargo test --offline -j 4 --test hash_and_offload_conformance` |
 | **Live 7-Protocol TCP/stdio Torture Suite (16 Suites)** | [tests/protocol_torture_suite.rs](tests/protocol_torture_suite.rs) | `cargo test --offline -j 4 --test protocol_torture_suite` |
 | **Formal Kani Proofs & Fuzz Suite** | [src/proofs.rs](src/proofs.rs) (`7` bounded HTTP/1.1, TLS ClientHello SNI & PROXYv2 proofs), [src/fuzz_tests.rs](src/fuzz_tests.rs) | `cargo test --offline -j 4 fuzz_tests` |
@@ -42,7 +41,7 @@ Single concise map of every protocol, CLI surface, security invariant, and its e
 | **Native C++20/Qt6 Desktop Companion** | [desktop/](desktop/README.md) | `cmake --build desktop/build -j 4` |
 | **Static `FROM scratch` Container & K8s Sidecar** | [Dockerfile](Dockerfile), [deploy/k8s-sidecar.yaml](deploy/k8s-sidecar.yaml) | `docker build -t nullplane:ci-scratch .` |
 
-## Full Release Gate (Must All Pass Before Tag/Flip)
+## Full Local Verification Suite
 ```sh
 bash scripts/check-licenses.sh
 cargo test --offline -j 4

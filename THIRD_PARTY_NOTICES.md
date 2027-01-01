@@ -2,7 +2,7 @@
 
 This file provides third-party attribution notices and verbatim license references for components statically linked in Nullplane release binaries, bundled in container images, or dynamically linked / bundled in the optional Nullplane Desktop companion (`desktop/`).
 
-> **Note:** This file satisfies third-party attribution and notice obligations for static musl Linux builds, container images, bundled fonts, and dynamically linked Qt 6 desktop libraries. It does **not** modify [`LICENSE`](LICENSE) (`Apache-2.0`), which governs Nullplane Open Core.
+> **Note:** This file satisfies third-party attribution and notice obligations for static musl Linux builds, container images, bundled fonts, and dynamically linked Qt 6 desktop libraries. It does **not** modify [`LICENSE`](LICENSE) (`Apache-2.0`), which governs Nullplane.
 
 ---
 
