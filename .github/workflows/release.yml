@@ -81,7 +81,7 @@ jobs:
             asset: nullplane-linux-aarch64-musl
             is_musl: true
             is_windows: false
-          - os: macos-14
+          - os: macos-latest
             target: aarch64-apple-darwin
             asset: nullplane-darwin-arm64
             is_musl: false
@@ -181,7 +181,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          cmake -S desktop -B desktop/build -G "Visual Studio 17 2022" -A x64 "-DCMAKE_PREFIX_PATH=$env:QT_ROOT_DIR"
+          cmake -S desktop -B desktop/build -A x64 "-DCMAKE_PREFIX_PATH=$env:QT_ROOT_DIR"
           cmake --build desktop/build --config Release --parallel 4
 
       - name: Stage Dynamically Linked Qt6 Bundle & Build Inno Setup .exe
@@ -230,7 +230,7 @@ jobs:
   build-desktop-macos:
     name: Build Unsigned macOS Desktop App (Apple Silicon arm64)
     needs: [preflight, build-assets]
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
@@ -289,7 +289,7 @@ jobs:
     name: Sign, Notarize & Package macOS .dmg (Isolated Signing Runner)
     needs: [build-desktop-macos]
     environment: release
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - name: Checkout Trusted Entitlements Only
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
