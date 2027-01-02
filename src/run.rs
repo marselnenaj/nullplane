@@ -189,6 +189,9 @@ const RO_PROTECTED_CWD_PARENT_DIRS: &[&str] = &[
     ".vscode",
     ".cursor",
     ".cargo",
+    ".husky",
+    ".githooks",
+    ".direnv",
 ];
 const RO_PROTECTED_CWD_FILES: &[&str] = &[
     ".mcp.json",
@@ -197,17 +200,34 @@ const RO_PROTECTED_CWD_FILES: &[&str] = &[
     ".vscode/settings.json",
     ".cursor/mcp.json",
     ".git/config",
+    ".gitmodules",
     ".claude/settings.json",
     ".claude/settings.local.json",
     ".cargo/config.toml",
+    ".cargo/config",
     ".npmrc",
+    ".yarnrc.yml",
+    ".pnpmfile.cjs",
     ".envrc",
+    "mise.toml",
+    ".mise.toml",
+    ".mise.local.toml",
+    "mise.local.toml",
+    ".tool-versions",
+    ".bashrc",
+    ".bash_profile",
+    ".profile",
+    ".zshrc",
+    ".zshenv",
+    ".zprofile",
 ];
 const RO_PROTECTED_HOME_DIRS: &[&str] = &[
     ".claude/hooks",
     ".claude/commands",
     ".claude/agents",
     ".claude/plugins",
+    ".claude/skills",
+    ".codex/skills",
     ".gemini/config",
     ".gemini/antigravity",
 ];
@@ -308,6 +328,17 @@ const SANDBOX_SCRUB_ENV_VARS: &[&str] = &[
     "DYLD_FRAMEWORK_PATH",
     "LD_PRELOAD",
 ];
+/// Host daemon/container/DB Unix socket directories masked inside Linux `--sandbox` when present
+/// (and not ancestors of `$PWD`/`--rw-path`) because `connect(2)` on AF_UNIX sockets succeeds over
+/// `--ro-bind / /` across network namespaces.
+const LINUX_MASKED_SOCKET_DIRS: &[&str] = &[
+    "/var/lib/mysql",
+    "/var/lib/lxd",
+    "/var/lib/incus",
+    "/var/snap/lxd",
+    "/var/lib/postgresql",
+    "/var/lib/redis",
+];
 /// High-risk host credential env vars scrubbed inside `--sandbox` unless explicitly passed via `--pass-env`.
 const SANDBOX_SCRUB_SECRET_ENV_VARS: &[&str] = &[
     "AWS_ACCESS_KEY_ID",
@@ -320,6 +351,7 @@ const SANDBOX_SCRUB_SECRET_ENV_VARS: &[&str] = &[
     "PYPI_API_TOKEN",
     "STRIPE_SECRET_KEY",
     "PGPASSWORD",
+    "PGPASSFILE",
     "MYSQL_PWD",
     "REDISCLI_AUTH",
     "KUBECONFIG",
@@ -327,6 +359,7 @@ const SANDBOX_SCRUB_SECRET_ENV_VARS: &[&str] = &[
 ];
 const PINNED_NO_PROXY: &str = "localhost,127.0.0.1,::1,[::1]";
 const DEFAULT_RUN_MAX_CONNS: usize = 256;
+const BRIDGE_GLOBAL_MAX_CONNS: usize = 128;
 const DEFAULT_RUN_TIMEOUT_SECS: u64 = 300;
 const MAX_RUN_TIMEOUT_SECS: u64 = 3600;
 const DB_URL_ENV_VARS: &[&str] = &[
@@ -343,12 +376,19 @@ const DB_URL_ENV_VARS: &[&str] = &[
 const RAW_DB_HOST_ENV_VARS: &[&str] = &[
     "PGHOST",
     "PGHOSTADDR",
+    "PGPORT",
+    "PGDATABASE",
+    "PGUSER",
+    "PGPASSFILE",
     "PGSERVICE",
     "PGSERVICEFILE",
     "PGSYSCONFDIR",
     "REDIS_HOST",
+    "REDIS_PORT",
     "REDIS_URI",
     "MYSQL_HOST",
+    "MYSQL_PORT",
+    "MYSQL_TCP_PORT",
     "MYSQL_UNIX_PORT",
     "MYSQL_HOME",
 ];
@@ -768,11 +808,48 @@ fn pg_query_requires_tls(suffix: &str) -> Option<String> {
         let Some((k_raw, v_raw)) = pair.split_once('=') else {
             continue;
         };
-        if percent_decode_query_token(k_raw) == "ssl" {
-            let val = percent_decode_query_token(v_raw);
-            if matches!(val.as_str(), "true" | "1" | "required" | "require" | "verify-ca" | "verify-full") {
-                return Some(format!("ssl={val}"));
+        let key = percent_decode_query_token(k_raw);
+        let val = percent_decode_query_token(v_raw);
+        match key.as_str() {
+            "ssl" => {
+                if matches!(
+                    val.as_str(),
+                    "true" | "1" | "required" | "require" | "verify-ca" | "verify-full" | "no-verify"
+                ) {
+                    return Some(format!("ssl={val}"));
+                }
             }
+            "sslnegotiation" if val == "direct" => return Some("sslnegotiation=direct".into()),
+            "channel_binding" if val == "require" => return Some("channel_binding=require".into()),
+            "gssencmode" if val == "require" => return Some("gssencmode=require".into()),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn redis_query_requires_tls(suffix: &str) -> Option<String> {
+    let (_, Some(query), _) = split_suffix_parts(suffix) else {
+        return None;
+    };
+    for pair in query.split('&') {
+        let Some((k_raw, v_raw)) = pair.split_once('=') else {
+            continue;
+        };
+        let key = percent_decode_query_token(k_raw);
+        let val = percent_decode_query_token(v_raw);
+        match key.as_str() {
+            "ssl" | "tls" => {
+                if matches!(val.as_str(), "true" | "1" | "required" | "require") {
+                    return Some(format!("{key}={val}"));
+                }
+            }
+            "ssl_cert_reqs" => {
+                if matches!(val.as_str(), "required" | "optional") {
+                    return Some(format!("ssl_cert_reqs={val}"));
+                }
+            }
+            _ => {}
         }
     }
     None
@@ -850,6 +927,14 @@ fn mysql_query_requires_tls(suffix: &str) -> Option<String> {
                     ));
                 }
             }
+            "usessl" | "requiressl" => {
+                if matches!(val.as_str(), "true" | "1") {
+                    return Some(format!("{key}={val}"));
+                }
+            }
+            "sslca" | "ssl-ca" if !val.is_empty() => {
+                return Some(format!("{key}=<set>"));
+            }
             _ => {}
         }
     }
@@ -900,6 +985,9 @@ impl ParsedDbUrl {
         {
             return None;
         }
+        if proto == DbProto::Redis && redis_query_requires_tls(suffix).is_some() {
+            return None;
+        }
         if auth.is_empty() { return None; }
         let (userinfo, hp) = match auth.rsplit_once('@') {
             Some((u, h)) => (Some(u.to_string()), h),
@@ -909,17 +997,18 @@ impl ParsedDbUrl {
         let (host, port, is_ipv6) = if let Some(after) = hp.strip_prefix('[') {
             let close = after.find(']')?;
             let h = &after[..close];
-            if h.is_empty() { return None; }
+            if h.is_empty() || h.parse::<std::net::Ipv6Addr>().is_err() { return None; }
             let rem = &after[close + 1..];
             let p = if rem.is_empty() { proto.default_port() }
             else { let v: u16 = rem.strip_prefix(':')?.parse().ok()?; if v == 0 { return None; } v };
             (h.to_string(), p, true)
         } else if let Some((h, ps)) = hp.split_once(':') {
-            if h.is_empty() || ps.contains(':') { return None; }
+            if h.is_empty() || ps.contains(':') || h.contains(['%', '\\', '[', ']']) { return None; }
             let v: u16 = ps.parse().ok()?;
             if v == 0 { return None; }
             (h.to_string(), v, false)
         } else {
+            if hp.contains(['%', '\\', '[', ']']) { return None; }
             (hp.to_string(), proto.default_port(), false)
         };
         Some(Self { proto, scheme: scheme.to_string(), userinfo, host, port, is_ipv6, suffix: suffix.to_string() })
@@ -936,7 +1025,12 @@ impl ParsedDbUrl {
             self.suffix.clone()
         };
         match &self.userinfo {
-            Some(u) => format!("{}://{}@127.0.0.1:{local_port}{safe_suffix}", self.scheme, u),
+            Some(u) => {
+                // Percent-encode literal '@' in userinfo so first-'@' vs last-'@' parsers
+                // cannot diverge and bypass 127.0.0.1 loopback rewriting!
+                let safe_u = u.replace('@', "%40");
+                format!("{}://{}@127.0.0.1:{local_port}{safe_suffix}", self.scheme, safe_u)
+            }
             None => format!("{}://127.0.0.1:{local_port}{safe_suffix}", self.scheme),
         }
     }
@@ -977,6 +1071,20 @@ fn inspect_db_env_vars_from<I: IntoIterator<Item = (String, String)>>(
         .find(|(k, _)| k.eq_ignore_ascii_case("PGSSLMODE"))
         .map(|(_, v)| v.trim().to_ascii_lowercase())
         .filter(|m| matches!(m.as_str(), "require" | "verify-ca" | "verify-full"));
+    let ambient_pg_extra_tls: Vec<(&str, String)> = [
+        ("PGCHANNELBINDING", "require"),
+        ("PGSSLNEGOTIATION", "direct"),
+        ("PGGSSENCMODE", "require"),
+    ]
+    .into_iter()
+    .filter_map(|(name, req)| {
+        map.iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.trim().to_ascii_lowercase())
+            .filter(|v| v == req)
+            .map(|v| (name, v))
+    })
+    .collect();
 
     let mut inspected_keys: Vec<String> = Vec::new();
     for (k, v) in &map {
@@ -1003,6 +1111,16 @@ fn inspect_db_env_vars_from<I: IntoIterator<Item = (String, String)>>(
                     || l.starts_with("mysql+")
                     || l == "mariadb"
                     || l.starts_with("mariadb+")
+                    || l == "mongodb"
+                    || l == "mongodb+srv"
+                    || l == "clickhouse"
+                    || l == "clickhouses"
+                    || l == "amqp"
+                    || l == "amqps"
+                    || l == "cockroachdb"
+                    || l == "cockroach"
+                    || l == "mssql"
+                    || l == "sqlserver"
                     || l == "jdbc:postgresql"
                     || l == "jdbc:mysql"
                     || l == "jdbc:mariadb"
@@ -1120,7 +1238,7 @@ fn inspect_db_env_vars_from<I: IntoIterator<Item = (String, String)>>(
             }
             if low_scheme == "redis" {
                 let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-                let auth = &rest[..end];
+                let (auth, suffix) = (&rest[..end], &rest[end..]);
                 let hp = match auth.rsplit_once('@') {
                     Some((_, h)) => h,
                     None => auth,
@@ -1128,6 +1246,13 @@ fn inspect_db_env_vars_from<I: IntoIterator<Item = (String, String)>>(
                 if hp.is_empty() {
                     let msg = format!(
                         "{k} uses an empty-host redis URI which nullplane run cannot transparently proxy; specify host:port or pass --no-db / --allow-unproxied-db."
+                    );
+                    record_unproxied_db_issue(&mut res, msg, fail_closed_unproxied);
+                    continue;
+                }
+                if let Some(tls_opt) = redis_query_requires_tls(suffix) {
+                    let msg = format!(
+                        "{k} requires upstream TLS ({tls_opt}) which nullplane run cannot transparently proxy without TLS downgrade; leaving {k} unproxied (pass --no-db or --allow-unproxied-db)."
                     );
                     record_unproxied_db_issue(&mut res, msg, fail_closed_unproxied);
                     continue;
@@ -1141,7 +1266,7 @@ fn inspect_db_env_vars_from<I: IntoIterator<Item = (String, String)>>(
             let is_local_sqlite = low.starts_with("sqlite:") || low.starts_with("file:");
             if !is_local_sqlite {
                 let msg = format!(
-                    "{k} contains an unrewritable DB connection string (e.g. libpq conninfo, Unix socket, or whitespace) which nullplane run cannot transparently proxy; use a standard single-host URL or pass --no-db / --allow-unproxied-db."
+                    "{k} contains an unrewritable DB connection string (e.g. libpq conninfo, Unix socket, unsupported DB scheme, or whitespace) which nullplane run cannot transparently proxy; use a standard single-host URL or pass --no-db / --allow-unproxied-db."
                 );
                 record_unproxied_db_issue(&mut res, msg, fail_closed_unproxied);
             }
@@ -1150,6 +1275,12 @@ fn inspect_db_env_vars_from<I: IntoIterator<Item = (String, String)>>(
     if let Some(ref amb) = ambient_pg_tls_mode {
         let msg = format!(
             "ambient PGSSLMODE={amb} is set; libpq clients require upstream TLS which nullplane run cannot transparently proxy (unset PGSSLMODE, bridge upstream TLS externally in front of standalone nullplane postgres, or pass --no-db / --allow-unproxied-db)."
+        );
+        record_unproxied_db_issue(&mut res, msg, fail_closed_unproxied);
+    }
+    for (name, val) in ambient_pg_extra_tls {
+        let msg = format!(
+            "ambient {name}={val} is set; libpq clients require upstream TLS/GSS encryption which nullplane run cannot transparently proxy (unset {name} or pass --no-db / --allow-unproxied-db)."
         );
         record_unproxied_db_issue(&mut res, msg, fail_closed_unproxied);
     }
@@ -1670,6 +1801,27 @@ pub fn discover_ro_protected_paths_with_rw(
                 }
             }
         }
+        // Protect custom git `core.hooksPath` directory if configured inside workspace root!
+        let git_cfg = root.join(".git/config");
+        if let Ok(cfg_txt) = std::fs::read_to_string(&git_cfg) {
+            for line in cfg_txt.lines() {
+                let t = line.trim();
+                if let Some((k, v)) = t.split_once('=') {
+                    if k.trim().eq_ignore_ascii_case("hookspath") {
+                        let raw_hp = v.trim().trim_matches('"').trim_matches('\'');
+                        if !raw_hp.is_empty() {
+                            let hp_path = PathBuf::from(raw_hp);
+                            let hp_abs = if hp_path.is_absolute() { hp_path } else { root.join(hp_path) };
+                            if let Ok(hp_canon) = std::fs::canonicalize(&hp_abs) {
+                                if std::fs::metadata(&hp_canon).is_ok_and(|m| m.is_dir()) {
+                                    push_unique_path(&mut dirs, hp_canon);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         for &rel in RO_PROTECTED_CWD_DIRS {
             let p = root.join(rel);
             if std::fs::metadata(&p).is_ok_and(|m| m.is_dir()) {
@@ -1761,8 +1913,57 @@ pub struct SandboxFsLayout {
     /// `--tmp-overlay` or `--ro-bind` on Linux so `mv .git .git.old` returns `EBUSY` and
     /// zero `.git/hooks` / `.git/config` writes can ever persist to the host!).
     pub rw_git_dirs: Vec<PathBuf>,
-    /// Whether `$PWD/.git` exists without `.git/hooks` (mount empty RO tmpfs at `.git/hooks`).
-    pub cloak_missing_git_hooks: Option<PathBuf>,
+    /// Missing `.git/hooks` dirs inside `$PWD`/`--rw-path` (mounted empty RO tmpfs when `caps.tmp_overlay`).
+    pub cloak_missing_git_hooks: Vec<PathBuf>,
+    /// Host Unix domain sockets discovered inside mounted agent dirs (e.g. `~/.codex/ipc/ipc.sock`)
+    /// that MUST be cloaked with `--ro-bind /dev/null` on Linux so `connect(2)` cannot reach host daemons!
+    pub host_unix_sockets: Vec<PathBuf>,
+}
+
+fn strip_trailing_sep(p: PathBuf) -> PathBuf {
+    let s = p.to_string_lossy();
+    let trimmed = s.trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        p
+    } else if trimmed.len() != s.len() {
+        PathBuf::from(trimmed)
+    } else {
+        p
+    }
+}
+
+#[cfg(unix)]
+fn walk_host_unix_sockets(
+    src_dir: &Path,
+    dest_dir: &Path,
+    depth: usize,
+    visited: &mut usize,
+    out: &mut Vec<PathBuf>,
+) {
+    use std::os::unix::fs::FileTypeExt;
+    if depth > 6 || *visited >= 4096 {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(src_dir) else {
+        return;
+    };
+    for ent in rd.flatten() {
+        *visited += 1;
+        if *visited >= 4096 {
+            return;
+        }
+        let Ok(ft) = ent.file_type() else {
+            continue;
+        };
+        let name = ent.file_name();
+        let next_src = src_dir.join(&name);
+        let next_dest = dest_dir.join(&name);
+        if ft.is_socket() {
+            push_unique_path(out, next_dest);
+        } else if ft.is_dir() && !ft.is_symlink() {
+            walk_host_unix_sockets(&next_src, &next_dest, depth + 1, visited, out);
+        }
+    }
 }
 
 fn is_forbidden_sandbox_rw_root(cand: &Path, home: Option<&Path>) -> bool {
@@ -1799,12 +2000,14 @@ pub fn discover_sandbox_fs_layout(
     audit_log: Option<&Path>,
 ) -> Result<SandboxFsLayout, String> {
     let cwd_raw = cwd.ok_or_else(|| "--sandbox requires a valid current working directory".to_string())?;
-    let cwd_canon = std::fs::canonicalize(cwd_raw).unwrap_or_else(|_| cwd_raw.to_path_buf());
+    let cwd_canon = strip_trailing_sep(
+        std::fs::canonicalize(cwd_raw).unwrap_or_else(|_| cwd_raw.to_path_buf()),
+    );
     validate_cloak_path_str(&cwd_canon)?;
 
     let home_canon = match home {
         Some(h) => {
-            let hc = std::fs::canonicalize(h).unwrap_or_else(|_| h.to_path_buf());
+            let hc = strip_trailing_sep(std::fs::canonicalize(h).unwrap_or_else(|_| h.to_path_buf()));
             validate_cloak_path_str(&hc)?;
             Some(hc)
         }
@@ -1918,23 +2121,31 @@ pub fn discover_sandbox_fs_layout(
     };
 
     let mut rw_git_dirs: Vec<PathBuf> = Vec::new();
+    let mut cloak_missing_git_hooks: Vec<PathBuf> = Vec::new();
     for root in std::iter::once(&cwd_canon).chain(extra_rw_paths.iter()) {
         let git_dir = root.join(".git");
         if std::fs::symlink_metadata(&git_dir).is_ok_and(|m| m.file_type().is_dir()) {
             validate_cloak_path_str(&git_dir)?;
-            push_unique_path(&mut rw_git_dirs, git_dir);
+            push_unique_path(&mut rw_git_dirs, git_dir.clone());
+            let hooks_dir = git_dir.join("hooks");
+            if std::fs::symlink_metadata(&hooks_dir).is_err() {
+                validate_cloak_path_str(&hooks_dir)?;
+                push_unique_path(&mut cloak_missing_git_hooks, hooks_dir);
+            }
         }
     }
 
-    let cloak_missing_git_hooks = {
-        let git_dir = cwd_canon.join(".git");
-        let hooks_dir = git_dir.join("hooks");
-        if std::fs::metadata(&git_dir).is_ok_and(|m| m.is_dir()) && std::fs::symlink_metadata(&hooks_dir).is_err() {
-            Some(hooks_dir)
-        } else {
-            None
+    let mut host_unix_sockets: Vec<PathBuf> = Vec::new();
+    #[cfg(unix)]
+    {
+        let mut visited = 0usize;
+        for (src, dest) in &rw_agent_dirs {
+            walk_host_unix_sockets(src, dest, 0, &mut visited, &mut host_unix_sockets);
         }
-    };
+        for sock in &host_unix_sockets {
+            validate_cloak_path_str(sock)?;
+        }
+    }
 
     Ok(SandboxFsLayout {
         cwd: cwd_canon,
@@ -1949,6 +2160,7 @@ pub fn discover_sandbox_fs_layout(
         audit_log_ro,
         rw_git_dirs,
         cloak_missing_git_hooks,
+        host_unix_sockets,
     })
 }
 
@@ -2062,36 +2274,30 @@ pub fn build_bwrap_sandbox_v2_args(
         }
     }
 
-    // Mask Btrfs snapshots & secondary backup mounts unless they are an ancestor of $PWD or --rw-path
+    // Mask Btrfs snapshots & secondary backup mounts unless they are an ancestor of $PWD or --rw-path.
+    // Defer `--remount-ro` if `self_exe_ro` resides inside a masked dir so Phase 2c can create its mountpoint!
     let mut actually_masked_dirs: Vec<PathBuf> = Vec::new();
-    for &mask_dir in LINUX_MASKED_ROOT_DIRS {
+    let mut deferred_remount_ro: Vec<String> = Vec::new();
+    for &mask_dir in LINUX_MASKED_ROOT_DIRS.iter().chain(LINUX_MASKED_SOCKET_DIRS.iter()) {
         let mp = Path::new(mask_dir);
         let needed_for_rw = layout.cwd.starts_with(mp)
             || layout.extra_rw_paths.iter().any(|r| r.starts_with(mp))
             || layout.home.as_ref().is_some_and(|h| h.starts_with(mp));
         if !needed_for_rw && std::fs::symlink_metadata(mp).is_ok_and(|m| m.file_type().is_dir()) {
+            let sz = if LINUX_MASKED_SOCKET_DIRS.contains(&mask_dir) { "4194304" } else { "16777216" };
             args.push("--size".to_string());
-            args.push("16777216".to_string());
+            args.push(sz.to_string());
             args.push("--tmpfs".to_string());
             args.push(mask_dir.to_string());
-            args.push("--remount-ro".to_string());
-            args.push(mask_dir.to_string());
+            let holds_self_exe = layout.self_exe_ro.as_ref().is_some_and(|e| e.starts_with(mp));
+            if holds_self_exe {
+                deferred_remount_ro.push(mask_dir.to_string());
+            } else {
+                args.push("--remount-ro".to_string());
+                args.push(mask_dir.to_string());
+            }
             actually_masked_dirs.push(mp.to_path_buf());
         }
-    }
-
-    // Mask host /var/lib/mysql if present (blocks direct MariaDB/MySQL Unix socket bypass over RO /)
-    let mysql_var = Path::new("/var/lib/mysql");
-    let mysql_needed = layout.cwd.starts_with(mysql_var)
-        || layout.extra_rw_paths.iter().any(|r| r.starts_with(mysql_var));
-    if !mysql_needed && std::fs::symlink_metadata(mysql_var).is_ok_and(|m| m.file_type().is_dir()) {
-        args.push("--size".to_string());
-        args.push("4194304".to_string());
-        args.push("--tmpfs".to_string());
-        args.push("/var/lib/mysql".to_string());
-        args.push("--remount-ro".to_string());
-        args.push("/var/lib/mysql".to_string());
-        actually_masked_dirs.push(mysql_var.to_path_buf());
     }
 
     // Keep /etc/resolv.conf readable when systemd-resolved symlinks it into /run
@@ -2131,15 +2337,15 @@ pub fn build_bwrap_sandbox_v2_args(
             args.push(s_dest);
         }
     }
-    // 1b. Single-file agent state (e.g. ~/.claude.json): use ephemeral copy when staged,
-    //     or fall back to READ-ONLY (NEVER direct host RW --bind!).
+    // 1b. Single-file agent state (e.g. ~/.claude.json): mount staged copy READ-ONLY inside the
+    //     bridge/stage dir (copied into sandbox's own size-capped $HOME tmpfs by `_netns-bridge` so
+    //     the sandbox NEVER gets a writable mount onto host `/tmp`!), or fall back to RO bind.
     if !layout.ephemeral_file_copies.is_empty() {
-        for (staged, dest) in &layout.ephemeral_file_copies {
+        for (staged, _dest) in &layout.ephemeral_file_copies {
             let s_staged = validate_cloak_path_str(staged)?;
-            let s_dest = validate_cloak_path_str(dest)?;
-            args.push("--bind".to_string());
+            args.push("--ro-bind".to_string());
+            args.push(s_staged.clone());
             args.push(s_staged);
-            args.push(s_dest);
         }
     } else {
         for (src, dest) in &layout.rw_agent_files {
@@ -2200,6 +2406,10 @@ pub fn build_bwrap_sandbox_v2_args(
         args.push(s.clone());
         args.push(s);
     }
+    for deferred in deferred_remount_ro {
+        args.push("--remount-ro".to_string());
+        args.push(deferred);
+    }
     // Remap canonical symlink targets inside rw_agent_dirs / ro_toolchains to their sandbox dest path.
     let remap_symlinked_dest = |p: &Path| -> PathBuf {
         for (src, dest) in layout.rw_agent_dirs.iter().chain(layout.ro_toolchains.iter()) {
@@ -2212,16 +2422,29 @@ pub fn build_bwrap_sandbox_v2_args(
         p.to_path_buf()
     };
     // 2d. Overlay RO protection ONLY on paths inside already-mounted RW subtrees (NEVER re-expose
-    //     hidden ~/.nullplane or ~/.config/Claude/claude_desktop_config.json into wiped $HOME!)
+    //     hidden ~/.nullplane or ~/.config/Claude/claude_desktop_config.json into wiped $HOME!).
+    //     Sort by remapped destination component count BEFORE pruning so parent mounts always win!
     let under_rw_mount = |p: &Path| -> bool {
         p.starts_with(&layout.cwd)
             || layout.extra_rw_paths.iter().any(|r| p.starts_with(r))
             || layout.rw_agent_dirs.iter().any(|(_, d)| p.starts_with(d))
     };
+    let mut remapped_ro_dirs: Vec<(&PathBuf, PathBuf)> = ro_targets
+        .dirs
+        .iter()
+        .map(|d| (d, remap_symlinked_dest(d)))
+        .filter(|(_, dest)| under_rw_mount(dest))
+        .collect();
+    remapped_ro_dirs.sort_by(|(sa, da), (sb, db)| {
+        da.components()
+            .count()
+            .cmp(&db.components().count())
+            .then_with(|| da.cmp(db))
+            .then_with(|| sa.cmp(sb))
+    });
     let mut emitted_ro_dirs: Vec<PathBuf> = Vec::new();
-    for dir in &ro_targets.dirs {
-        let dest = remap_symlinked_dest(dir);
-        if under_rw_mount(&dest) && !emitted_ro_dirs.iter().any(|e| dest.starts_with(e)) {
+    for (dir, dest) in remapped_ro_dirs {
+        if !emitted_ro_dirs.iter().any(|e| dest.starts_with(e)) {
             let s_src = validate_cloak_path_str(dir)?;
             let s_dest = validate_cloak_path_str(&dest)?;
             args.push("--ro-bind".to_string());
@@ -2230,11 +2453,16 @@ pub fn build_bwrap_sandbox_v2_args(
             emitted_ro_dirs.push(dest);
         }
     }
+    let mut remapped_ro_files: Vec<(&PathBuf, PathBuf)> = ro_targets
+        .files
+        .iter()
+        .map(|f| (f, remap_symlinked_dest(f)))
+        .filter(|(_, dest)| under_rw_mount(dest))
+        .collect();
+    remapped_ro_files.sort_by(|(sa, da), (sb, db)| da.cmp(db).then_with(|| sa.cmp(sb)));
     let mut emitted_ro_files: Vec<PathBuf> = Vec::new();
-    for file in &ro_targets.files {
-        let dest = remap_symlinked_dest(file);
-        if under_rw_mount(&dest)
-            && !emitted_ro_dirs.iter().any(|e| dest.starts_with(e))
+    for (file, dest) in remapped_ro_files {
+        if !emitted_ro_dirs.iter().any(|e| dest.starts_with(e))
             && !emitted_ro_files.iter().any(|e| e == &dest)
         {
             let s_src = validate_cloak_path_str(file)?;
@@ -2251,17 +2479,20 @@ pub fn build_bwrap_sandbox_v2_args(
         args.push(s.clone());
         args.push(s);
     }
-    if let Some(ref missing_hooks) = layout.cloak_missing_git_hooks {
-        let s = validate_cloak_path_str(missing_hooks)?;
-        args.push("--size".to_string());
-        args.push("4194304".to_string());
-        args.push("--tmpfs".to_string());
-        args.push(s.clone());
-        args.push("--remount-ro".to_string());
-        args.push(s);
+    // Only cloak missing `.git/hooks` when `caps.tmp_overlay == true` (when false, `.git` is already RO!).
+    if caps.tmp_overlay {
+        for missing_hooks in &layout.cloak_missing_git_hooks {
+            let s = validate_cloak_path_str(missing_hooks)?;
+            args.push("--size".to_string());
+            args.push("4194304".to_string());
+            args.push("--tmpfs".to_string());
+            args.push(s.clone());
+            args.push("--remount-ro".to_string());
+            args.push(s);
+        }
     }
 
-    // === PHASE 3: SECRET CLOAKS LAST (ALWAYS WIN!) ===
+    // === PHASE 3: SECRET CLOAKS & HOST UNIX SOCKET CLOAKS LAST (ALWAYS WIN!) ===
     let path_is_mounted = |p: &Path| -> bool {
         if actually_masked_dirs.iter().any(|m| p.starts_with(m)) {
             return false;
@@ -2277,10 +2508,16 @@ pub fn build_bwrap_sandbox_v2_args(
         !under_wiped_home && !p.starts_with("/tmp") && !p.starts_with("/run") && !p.starts_with("/var/tmp")
     };
 
+    let mut remapped_cloak_dirs: Vec<PathBuf> = cloak_targets
+        .dirs
+        .iter()
+        .map(|d| remap_symlinked_dest(d))
+        .filter(|dest| path_is_mounted(dest))
+        .collect();
+    remapped_cloak_dirs.sort_by(|a, b| a.components().count().cmp(&b.components().count()).then_with(|| a.cmp(b)));
     let mut emitted_cloak_dirs: Vec<PathBuf> = Vec::new();
-    for dir in &cloak_targets.dirs {
-        let dest = remap_symlinked_dest(dir);
-        if path_is_mounted(&dest) && !emitted_cloak_dirs.iter().any(|e| dest.starts_with(e)) {
+    for dest in remapped_cloak_dirs {
+        if !emitted_cloak_dirs.iter().any(|e| dest.starts_with(e)) {
             let s = validate_cloak_path_str(&dest)?;
             args.push("--size".to_string());
             args.push("4194304".to_string());
@@ -2291,11 +2528,19 @@ pub fn build_bwrap_sandbox_v2_args(
             emitted_cloak_dirs.push(dest);
         }
     }
+    let mut remapped_cloak_files: Vec<PathBuf> = cloak_targets
+        .files
+        .iter()
+        .map(|f| remap_symlinked_dest(f))
+        .filter(|dest| path_is_mounted(dest))
+        .collect();
+    // Also cloak any host Unix domain sockets discovered inside mounted agent dirs (e.g. ~/.codex/ipc/ipc.sock)!
+    remapped_cloak_files.extend(layout.host_unix_sockets.iter().cloned());
+    remapped_cloak_files.sort();
+    remapped_cloak_files.dedup();
     let mut emitted_cloak_files: Vec<PathBuf> = Vec::new();
-    for file in &cloak_targets.files {
-        let dest = remap_symlinked_dest(file);
-        if path_is_mounted(&dest)
-            && !emitted_cloak_dirs.iter().any(|e| dest.starts_with(e))
+    for dest in remapped_cloak_files {
+        if !emitted_cloak_dirs.iter().any(|e| dest.starts_with(e))
             && !emitted_cloak_files.iter().any(|e| e == &dest)
         {
             let s = validate_cloak_path_str(&dest)?;
@@ -2328,25 +2573,14 @@ fn escape_seatbelt_str(raw: &str) -> Result<String, String> {
     Ok(out)
 }
 
-/// Builds a case-insensitive SBPL regex matching `<root>/<rel>` (defeating APFS case-insensitive
-/// `file-write-create` bypasses like `.MCP.JSON` or `.git/HOOKS/...` on absent paths).
+/// Builds a case-insensitive SBPL regex matching the FULL `path` (defeating APFS case-insensitive
+/// bypasses across the entire path including parent dirs like `.GIT`, `.ENV`, `.VSCODE`, `.MCP.JSON`).
 /// Note: SBPL `#"..."` regex literals take single-backslash regex escapes (`\.`), NOT doubled `\\.`.
-fn sbpl_case_insensitive_suffix_regex(root: &Path, rel: &str, is_dir: bool) -> Result<String, String> {
-    let root_str = validate_cloak_path_str(root)?;
+fn sbpl_case_insensitive_path_regex(full_path: &Path, is_dir: bool) -> Result<String, String> {
+    let raw = validate_cloak_path_str(full_path)?;
+    let trimmed = if raw == "/" { "/" } else { raw.trim_end_matches('/') };
     let mut rx = String::from("^");
-    for ch in root_str.trim_end_matches('/').chars() {
-        match ch {
-            '"' => rx.push_str("\\\""),
-            '\\' => rx.push_str("\\\\"),
-            '.' | '+' | '*' | '?' | '^' | '$' | '(' | ')' | '[' | ']' | '{' | '}' | '|' => {
-                rx.push('\\');
-                rx.push(ch);
-            }
-            c => rx.push(c),
-        }
-    }
-    rx.push('/');
-    for ch in rel.trim_start_matches('/').chars() {
+    for ch in trimmed.chars() {
         if ch.is_ascii_alphabetic() {
             rx.push('[');
             rx.push(ch.to_ascii_lowercase());
@@ -2372,6 +2606,38 @@ fn sbpl_case_insensitive_suffix_regex(root: &Path, rel: &str, is_dir: bool) -> R
     Ok(rx)
 }
 
+/// Returns the APFS Data-volume firmlink alias (`/System/Volumes/Data<path>`) so direct access
+/// through `/System/Volumes/Data/Users/...` cannot bypass `/Users/...` Seatbelt deny rules.
+fn macos_data_volume_alias(p: &Path) -> Option<PathBuf> {
+    let s = p.to_str()?;
+    if !s.starts_with('/') || s == "/" || s.starts_with("/System/Volumes/Data") {
+        return None;
+    }
+    Some(PathBuf::from(format!("/System/Volumes/Data{s}")))
+}
+
+fn emit_seatbelt_deny_variants(
+    prof: &mut String,
+    ops: &str,
+    path: &Path,
+    is_dir: bool,
+) -> Result<(), String> {
+    use std::fmt::Write;
+    let kind = if is_dir { "subpath" } else { "literal" };
+    let mut variants = vec![path.to_path_buf()];
+    if let Some(alias) = macos_data_volume_alias(path) {
+        variants.push(alias);
+    }
+    for v in variants {
+        let s = validate_cloak_path_str(&v)?;
+        let esc = escape_seatbelt_str(&s)?;
+        let rx = sbpl_case_insensitive_path_regex(&v, is_dir)?;
+        let _ = writeln!(prof, "(deny {ops} ({kind} \"{esc}\"))");
+        let _ = writeln!(prof, "(deny {ops} (regex #\"{rx}\"))");
+    }
+    Ok(())
+}
+
 fn canonicalize_macos_seatbelt_tmpdir(p: &Path) -> PathBuf {
     if let Ok(canon) = std::fs::canonicalize(p) {
         return canon;
@@ -2387,26 +2653,28 @@ fn canonicalize_macos_seatbelt_tmpdir(p: &Path) -> PathBuf {
 }
 
 /// Builds a minimal macOS Seatbelt (`sandbox-exec -f`) profile that denies read/write/clone/link
-/// access to every cloaked secret directory and file while keeping the rest of the agent intact.
+/// access (case-insensitive + `/System/Volumes/Data` firmlink alias + ancestor rename locks)
+/// to every cloaked secret directory and file while keeping the rest of the agent intact.
 pub fn build_macos_seatbelt_profile(targets: &SecretCloakTargets) -> Result<String, String> {
     build_macos_seatbelt_profile_with_options(targets, &SecretCloakTargets::default(), None, None, false, &[])
 }
 
-/// Builds a macOS Seatbelt (`sandbox-exec -f`) profile with full v2.2 kernel lockdown when
+/// Builds a macOS Seatbelt (`sandbox-exec -f`) profile with full v2.3 kernel lockdown when
 /// `sandbox_mode == true`:
 /// - `(deny network*)` + ONLY `(allow network-outbound (remote tcp "localhost:<port>"))` +
-///   scoped per-run `0700` sandbox tmpdir AF_UNIX path rules (blocks Docker/OrbStack/Colima,
-///   launchd SSH agent, `/var/run/mDNSResponder`, UDP, and LAN listeners!)
-/// - `(deny signal)` + `(allow signal (target same-sandbox))` + numeric `TIOCSTI` (`2147578994`)
-/// - Blocks dangerous host IPC/XPC (`appleevent-send`, `user-preference-write`,
-///   `distributed-notification-post`, `lsopen`, `mach-register`, cross-sandbox `process-info*`,
-///   and `mach-lookup` on `lsd`/`launchservicesd`, `appleevents`, `pasteboard`, `cfprefsd`,
-///   `securityd`, `mds`!)
-/// - Global `(deny file-write*)`, `(deny file-link)`, `(deny file-clone)` (defeating APFS
-///   `clonefile(2)`/`link(2)` bypasses of `$HOME` default-deny reads and RO configs!)
-/// - Default-deny `$HOME` reads (with ancestor `file-read-metadata`) + RO `~/.claude.json` +
-///   case-insensitive APFS regex denies for all absent CWD & HOME execution/config paths +
-///   ancestor `(deny file-write-unlink ...)` locks!
+///   scoped per-run `0700` sandbox tmpdir AF_UNIX path rules (outbound/inbound/bind)
+/// - `(deny signal)` / `(deny process-info*)` scoped to `same-sandbox` + numeric `TIOCSTI`
+/// - Blocks dangerous host IPC/XPC/GUI escalation (`appleevent-send`, `user-preference-write`,
+///   `distributed-notification-post`, `lsopen`, `mach-register`, `hid-control`,
+///   `authorization-right-obtain`, `system-privilege`, `nvram*`, `iokit-set-properties`,
+///   and `mach-lookup` on `lsd`/`launchservicesd`, `appleevents`, `pasteboard`, `secd`, `mds`)
+///   while preserving `SecurityServer`/`securityd`/`cfprefsd` so Go/Rust/Swift TLS works!
+/// - Global `(deny file-write*)`, `(deny file-link)`, `(deny file-clone)`
+/// - Default-deny `$HOME` & `/Volumes` reads (+ `/System/Volumes/Data` firmlink aliases!),
+///   RO `~/.claude.json`, writable-root `file-write-unlink file-write-create` locks (defeating
+///   `mv ~/.claude $TMPDIR/c` & `mv $PWD $TMPDIR/p`!), and full-path case-insensitive APFS regexes
+///   across ALL cloaked secrets, RO configs, absent parent dirs (`.vscode`/`.claude`/`.husky`/`.git`),
+///   symlinked agent dirs, `audit_log_ro`, `self_exe_ro`, and ancestors!
 pub fn build_macos_seatbelt_profile_with_options(
     cloak_targets: &SecretCloakTargets,
     ro_targets: &SecretCloakTargets,
@@ -2433,10 +2701,15 @@ pub fn build_macos_seatbelt_profile_with_options(
         if let Some(ref stmp) = canon_stmp {
             let esc = escape_seatbelt_str(&validate_cloak_path_str(stmp)?)?;
             let _ = writeln!(prof, "(allow network-outbound (subpath \"{esc}\"))");
+            let _ = writeln!(prof, "(allow network-inbound (subpath \"{esc}\"))");
             let _ = writeln!(prof, "(allow network-bind (subpath \"{esc}\"))");
         }
 
-        // 2. Signal, TIOCSTI, and host IPC/XPC/LaunchServices/AppleEvents lockdown
+        // 2. Signal, TIOCSTI, GUI/HID, privilege, and host IPC/XPC/LaunchServices lockdown.
+        //    Note: `com.apple.SecurityServer`/`securityd`/`cfprefsd` remain reachable so Go/Rust/Swift
+        //    TLS certificate verification & CoreFoundation startup work cleanly, while Login Keychain
+        //    is blocked by `$HOME` default-deny, iCloud Keychain by `com.apple.secd`, and prefs by
+        //    `(deny user-preference-write)`!
         prof.push_str("(deny signal)\n(allow signal (target same-sandbox))\n");
         prof.push_str("(deny file-ioctl (ioctl-command 2147578994))\n");
         prof.push_str("(deny appleevent-send)\n");
@@ -2444,15 +2717,19 @@ pub fn build_macos_seatbelt_profile_with_options(
         prof.push_str("(deny distributed-notification-post)\n");
         prof.push_str("(deny lsopen)\n");
         prof.push_str("(deny mach-register)\n");
+        prof.push_str("(deny hid-control)\n");
+        prof.push_str("(deny authorization-right-obtain)\n");
+        prof.push_str("(deny system-privilege)\n");
+        prof.push_str("(deny nvram*)\n");
+        prof.push_str("(deny iokit-set-properties)\n");
         prof.push_str("(deny process-info*)\n(allow process-info* (target same-sandbox))\n");
         for svc in [
             "com.apple.lsd",
             "com.apple.coreservices.launchservicesd",
             "com.apple.coreservices.appleevents",
             "com.apple.pasteboard.1",
-            "com.apple.cfprefsd.agent",
-            "com.apple.securityd",
-            "com.apple.SecurityServer",
+            "com.apple.secd",
+            "com.apple.security.keychain-circle-notification",
             "com.apple.metadata.mds",
         ] {
             let _ = writeln!(prof, "(deny mach-lookup (global-name \"{svc}\"))");
@@ -2469,12 +2746,18 @@ pub fn build_macos_seatbelt_profile_with_options(
         }
 
         if let Some(lay) = layout {
+            // Mask /Volumes (Time Machine backups & external drives) unless workspace/home is under /Volumes
+            let volumes_needed = lay.cwd.starts_with("/Volumes")
+                || lay.extra_rw_paths.iter().any(|r| r.starts_with("/Volumes"))
+                || lay.home.as_ref().is_some_and(|h| h.starts_with("/Volumes"));
+            if !volumes_needed {
+                emit_seatbelt_deny_variants(&mut prof, "file-read*", Path::new("/Volumes"), true)?;
+            }
+
             let cwd_esc = escape_seatbelt_str(&validate_cloak_path_str(&lay.cwd)?)?;
-            // 4. Default-deny ALL $HOME reads (closes zsh_history, CloudStorage, iCloud, 1Password,
-            //    Keychains, Chrome/Safari/Firefox cookies, ~/.ssh, ~/.aws in one rule!)
+            // 4. Default-deny ALL $HOME reads (+ /System/Volumes/Data firmlink alias + case-insensitive!)
             if let Some(ref h) = lay.home {
-                let h_esc = escape_seatbelt_str(&validate_cloak_path_str(h)?)?;
-                let _ = writeln!(prof, "(deny file-read* (subpath \"{h_esc}\"))");
+                emit_seatbelt_deny_variants(&mut prof, "file-read*", h, true)?;
                 let mut meta_ancestors: Vec<PathBuf> = Vec::new();
                 for target in std::iter::once(&lay.cwd)
                     .chain(lay.extra_rw_paths.iter())
@@ -2522,71 +2805,81 @@ pub fn build_macos_seatbelt_profile_with_options(
                 for p in [src, dest] {
                     let esc = escape_seatbelt_str(&validate_cloak_path_str(p)?)?;
                     let _ = writeln!(prof, "(allow file-read* (literal \"{esc}\"))");
-                    let _ = writeln!(prof, "(deny file-write* file-link file-clone (literal \"{esc}\"))");
+                    emit_seatbelt_deny_variants(&mut prof, "file-write* file-link file-clone", p, false)?;
                 }
             }
             for rw in &lay.extra_rw_paths {
                 let esc = escape_seatbelt_str(&validate_cloak_path_str(rw)?)?;
                 let _ = writeln!(prof, "(allow file-read* file-write* (subpath \"{esc}\"))");
             }
-            // Always deny writes (both exact + case-insensitive APFS regex!) to critical workspace
-            // and HOME agent config paths EVEN WHEN ABSENT on disk!
+            // Lock EVERY writable root itself against rename/unlink/create (defeats `mv ~/.claude $TMPDIR/c`
+            // and `mv $PWD $TMPDIR/p` moving an entire root out from under Seatbelt deny rules!).
+            for root in std::iter::once(&lay.cwd)
+                .chain(lay.extra_rw_paths.iter())
+                .chain(lay.rw_agent_dirs.iter().flat_map(|(s, d)| [s, d]))
+            {
+                emit_seatbelt_deny_variants(&mut prof, "file-write-unlink file-write-create", root, false)?;
+            }
+
+            // Always deny writes (exact + case-insensitive full-path regex + /System/Volumes/Data alias!)
+            // to critical workspace parent dirs, files, `.git`, and HOME agent configs EVEN WHEN ABSENT!
             for root in std::iter::once(&lay.cwd).chain(lay.extra_rw_paths.iter()) {
+                for &rel in RO_PROTECTED_CWD_PARENT_DIRS {
+                    emit_seatbelt_deny_variants(&mut prof, "file-write* file-link file-clone", &root.join(rel), true)?;
+                }
                 for &rel in RO_PROTECTED_CWD_DIRS {
-                    let p = root.join(rel);
-                    let esc = escape_seatbelt_str(&validate_cloak_path_str(&p)?)?;
-                    let rx = sbpl_case_insensitive_suffix_regex(root, rel, true)?;
-                    let _ = writeln!(prof, "(deny file-write* file-link file-clone (subpath \"{esc}\"))");
-                    let _ = writeln!(prof, "(deny file-write* file-link file-clone (regex #\"{rx}\"))");
+                    emit_seatbelt_deny_variants(&mut prof, "file-write* file-link file-clone", &root.join(rel), true)?;
                 }
                 for &rel in RO_PROTECTED_CWD_FILES {
-                    let p = root.join(rel);
-                    let esc = escape_seatbelt_str(&validate_cloak_path_str(&p)?)?;
-                    let rx = sbpl_case_insensitive_suffix_regex(root, rel, false)?;
-                    let _ = writeln!(prof, "(deny file-write* file-link file-clone (literal \"{esc}\"))");
-                    let _ = writeln!(prof, "(deny file-write* file-link file-clone (regex #\"{rx}\"))");
+                    emit_seatbelt_deny_variants(&mut prof, "file-write* file-link file-clone", &root.join(rel), false)?;
                 }
-                // Protect git worktree `.git` regular file against overwrite when present as a file
                 let dot_git = root.join(".git");
-                if std::fs::metadata(&dot_git).is_ok_and(|m| m.is_file()) {
-                    let esc = escape_seatbelt_str(&validate_cloak_path_str(&dot_git)?)?;
-                    let rx = sbpl_case_insensitive_suffix_regex(root, ".git", false)?;
-                    let _ = writeln!(prof, "(deny file-write* file-link file-clone (literal \"{esc}\"))");
-                    let _ = writeln!(prof, "(deny file-write* file-link file-clone (regex #\"{rx}\"))");
+                if std::fs::symlink_metadata(&dot_git).is_ok_and(|m| m.file_type().is_dir()) {
+                    // Existing `.git` dir: lock `.git` itself against `mv .git`/replacement while letting
+                    // normal git ops write `.git/index.lock`; `.git/hooks` & `.git/config` stay RO!
+                    emit_seatbelt_deny_variants(&mut prof, "file-write-unlink file-write-create", &dot_git, false)?;
+                } else {
+                    // Absent `.git` or git worktree `.git` regular file: deny creation/overwrite entirely!
+                    emit_seatbelt_deny_variants(&mut prof, "file-write* file-link file-clone", &dot_git, true)?;
                 }
             }
             if let Some(ref h) = lay.home {
                 for &rel in RO_PROTECTED_HOME_DIRS {
                     let p = h.join(rel);
-                    let esc = escape_seatbelt_str(&validate_cloak_path_str(&p)?)?;
-                    let rx = sbpl_case_insensitive_suffix_regex(h, rel, true)?;
-                    let _ = writeln!(prof, "(deny file-write* file-link file-clone (subpath \"{esc}\"))");
-                    let _ = writeln!(prof, "(deny file-write* file-link file-clone (regex #\"{rx}\"))");
+                    emit_seatbelt_deny_variants(&mut prof, "file-write* file-link file-clone", &p, true)?;
+                    for (src, dest) in &lay.rw_agent_dirs {
+                        if src != dest {
+                            if let Ok(sub) = p.strip_prefix(dest) {
+                                emit_seatbelt_deny_variants(&mut prof, "file-write* file-link file-clone", &src.join(sub), true)?;
+                            }
+                        }
+                    }
                 }
                 for &rel in RO_PROTECTED_HOME_FILES {
                     let p = h.join(rel);
-                    let esc = escape_seatbelt_str(&validate_cloak_path_str(&p)?)?;
-                    let rx = sbpl_case_insensitive_suffix_regex(h, rel, false)?;
-                    let _ = writeln!(prof, "(deny file-write* file-link file-clone (literal \"{esc}\"))");
-                    let _ = writeln!(prof, "(deny file-write* file-link file-clone (regex #\"{rx}\"))");
+                    emit_seatbelt_deny_variants(&mut prof, "file-write* file-link file-clone", &p, false)?;
+                    for (src, dest) in &lay.rw_agent_dirs {
+                        if src != dest {
+                            if let Ok(sub) = p.strip_prefix(dest) {
+                                emit_seatbelt_deny_variants(&mut prof, "file-write* file-link file-clone", &src.join(sub), false)?;
+                            }
+                        }
+                    }
                 }
             }
             if let Some(ref al) = lay.audit_log_ro {
-                let esc = escape_seatbelt_str(&validate_cloak_path_str(al)?)?;
-                let _ = writeln!(prof, "(deny file-write* file-link file-clone (literal \"{esc}\"))");
+                emit_seatbelt_deny_variants(&mut prof, "file-write* file-link file-clone", al, false)?;
             }
             if let Some(ref exe) = lay.self_exe_ro {
-                let esc = escape_seatbelt_str(&validate_cloak_path_str(exe)?)?;
-                let _ = writeln!(prof, "(deny file-write* file-link file-clone (literal \"{esc}\"))");
+                emit_seatbelt_deny_variants(&mut prof, "file-write* file-link file-clone", exe, false)?;
             }
         }
     }
 
-    // Deny writes to discovered RO dirs/files + lock their intermediate ancestors against rename()!
+    // Deny writes to discovered RO dirs/files + lock their intermediate ancestors against rename()/replace()!
     let mut unlink_locked_ancestors: Vec<PathBuf> = Vec::new();
     let collect_ancestors = |target: &Path, roots: &[&Path], out: &mut Vec<PathBuf>| {
         if roots.is_empty() {
-            // Standalone --hide-secrets mode: lock all non-root parent dirs against `mv dir dir_x`!
             let mut cur = target.parent();
             while let Some(anc) = cur {
                 if anc == Path::new("/") || anc.components().count() <= 1 {
@@ -2622,7 +2915,11 @@ pub fn build_macos_seatbelt_profile_with_options(
     if sandbox_mode {
         if let Some(lay) = layout {
             for root in std::iter::once(&lay.cwd).chain(lay.extra_rw_paths.iter()) {
-                for &rel in RO_PROTECTED_CWD_DIRS.iter().chain(RO_PROTECTED_CWD_FILES.iter()) {
+                for &rel in RO_PROTECTED_CWD_PARENT_DIRS
+                    .iter()
+                    .chain(RO_PROTECTED_CWD_DIRS.iter())
+                    .chain(RO_PROTECTED_CWD_FILES.iter())
+                {
                     collect_ancestors(&root.join(rel), &writable_roots, &mut unlink_locked_ancestors);
                 }
             }
@@ -2642,31 +2939,22 @@ pub fn build_macos_seatbelt_profile_with_options(
 
     for dir in &ro_targets.dirs {
         collect_ancestors(dir, &writable_roots, &mut unlink_locked_ancestors);
-        let s = validate_cloak_path_str(dir)?;
-        let esc = escape_seatbelt_str(&s)?;
-        let _ = writeln!(prof, "(deny file-write* file-link file-clone (subpath \"{esc}\"))");
+        emit_seatbelt_deny_variants(&mut prof, "file-write* file-link file-clone", dir, true)?;
     }
     for file in &ro_targets.files {
         collect_ancestors(file, &writable_roots, &mut unlink_locked_ancestors);
-        let s = validate_cloak_path_str(file)?;
-        let esc = escape_seatbelt_str(&s)?;
-        let _ = writeln!(prof, "(deny file-write* file-link file-clone (literal \"{esc}\"))");
+        emit_seatbelt_deny_variants(&mut prof, "file-write* file-link file-clone", file, false)?;
     }
     for dir in &cloak_targets.dirs {
         collect_ancestors(dir, &writable_roots, &mut unlink_locked_ancestors);
-        let s = validate_cloak_path_str(dir)?;
-        let esc = escape_seatbelt_str(&s)?;
-        let _ = writeln!(prof, "(deny file-read* file-write* file-clone file-link (subpath \"{esc}\"))");
+        emit_seatbelt_deny_variants(&mut prof, "file-read* file-write* file-clone file-link", dir, true)?;
     }
     for file in &cloak_targets.files {
         collect_ancestors(file, &writable_roots, &mut unlink_locked_ancestors);
-        let s = validate_cloak_path_str(file)?;
-        let esc = escape_seatbelt_str(&s)?;
-        let _ = writeln!(prof, "(deny file-read* file-write* file-clone file-link (literal \"{esc}\"))");
+        emit_seatbelt_deny_variants(&mut prof, "file-read* file-write* file-clone file-link", file, false)?;
     }
     for anc in unlink_locked_ancestors {
-        let esc = escape_seatbelt_str(&validate_cloak_path_str(&anc)?)?;
-        let _ = writeln!(prof, "(deny file-write-unlink (literal \"{esc}\"))");
+        emit_seatbelt_deny_variants(&mut prof, "file-write-unlink file-write-create", &anc, false)?;
     }
     Ok(prof)
 }
@@ -2674,12 +2962,14 @@ pub fn build_macos_seatbelt_profile_with_options(
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct NetnsBridgeConfig {
     mappings: Vec<(u16, PathBuf)>,
+    stage_files: Vec<(PathBuf, PathBuf)>,
     timeout_secs: u64,
     child_cmd: Vec<String>,
 }
 
 fn parse_netns_bridge_args(args: &[String]) -> Result<NetnsBridgeConfig, String> {
     let mut mappings: Vec<(u16, PathBuf)> = Vec::new();
+    let mut stage_files: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut timeout_secs: u64 = DEFAULT_RUN_TIMEOUT_SECS;
     let mut child_cmd: Option<Vec<String>> = None;
     let mut i = 0usize;
@@ -2710,6 +3000,19 @@ fn parse_netns_bridge_args(args: &[String]) -> Result<NetnsBridgeConfig, String>
                 return Err(format!("duplicate --map port {port}"));
             }
             mappings.push((port, PathBuf::from(sock_str)));
+        } else if a == "--stage-file" || a.starts_with("--stage-file=") {
+            let spec = take_flag_val(args, &mut i, "--stage-file")?;
+            let (src_str, dst_str) = spec
+                .split_once('=')
+                .ok_or_else(|| format!("invalid --stage-file '{spec}' (expected <src>=<dest>)"))?;
+            if src_str.is_empty()
+                || dst_str.is_empty()
+                || src_str.bytes().any(|b| matches!(b, b'\0' | b'\r' | b'\n'))
+                || dst_str.bytes().any(|b| matches!(b, b'\0' | b'\r' | b'\n'))
+            {
+                return Err(format!("invalid --stage-file path '{spec}'"));
+            }
+            stage_files.push((PathBuf::from(src_str), PathBuf::from(dst_str)));
         } else if a == "--timeout-secs" || a.starts_with("--timeout-secs=") {
             let raw = take_flag_val(args, &mut i, "--timeout-secs")?;
             let n: u64 = raw.parse().map_err(|_| format!("invalid --timeout-secs '{raw}'"))?;
@@ -2723,7 +3026,7 @@ fn parse_netns_bridge_args(args: &[String]) -> Result<NetnsBridgeConfig, String>
         i += 1;
     }
     let child_cmd = child_cmd.ok_or("_netns-bridge requires '-- <command> [args...]'")?;
-    Ok(NetnsBridgeConfig { mappings, timeout_secs, child_cmd })
+    Ok(NetnsBridgeConfig { mappings, stage_files, timeout_secs, child_cmd })
 }
 
 #[cfg(unix)]
@@ -2768,6 +3071,7 @@ fn relay_tcp_unix_bidirectional(
     tcp: std::net::TcpStream,
     unix: std::os::unix::net::UnixStream,
     timeout_secs: u64,
+    is_host_bridge: bool,
 ) {
     use std::net::Shutdown;
     let idle = Some(std::time::Duration::from_secs(timeout_secs.clamp(1, MAX_RUN_TIMEOUT_SECS)));
@@ -2782,23 +3086,30 @@ fn relay_tcp_unix_bidirectional(
     };
     let mut tcp_w = tcp;
     let mut unix_r = unix;
-    let unix_r_timeout_ctl = unix_r.try_clone().ok();
-    let tcp_r_timeout_ctl = tcp_r.try_clone().ok();
-    let t_in = thread::Builder::new().name("np-sb-copy".into()).spawn(move || {
+    // Direction-aware half-close:
+    // - On host bridge: `tcp` is upstream proxy (server) and `unix` is sandbox client.
+    //   When server (`tcp_r`) hits EOF, shorten client-request (`unix_w` shares socket with `unix_r`)
+    //   read timeout to 5s so abandoned half-open clients cannot pin bridge permits, while keeping
+    //   full `idle` timeout on server->client streaming responses!
+    // - On inner bridge: `tcp` is sandbox client and `unix` is host proxy (server).
+    //   When server (`unix_r`) hits EOF, shorten client-request (`tcp_w` shares socket with `tcp_r`)
+    //   read timeout to 5s while keeping full `idle` on server->client responses!
+    let Ok(handle) = thread::Builder::new().name("np-sb-copy".into()).spawn(move || {
         let _ = std::io::copy(&mut tcp_r, &mut unix_w);
         let _ = unix_w.shutdown(Shutdown::Write);
-        if let Some(ref ctl) = unix_r_timeout_ctl {
-            let _ = ctl.set_read_timeout(half_close_grace);
+        if is_host_bridge {
+            let _ = unix_w.set_read_timeout(half_close_grace);
         }
-    });
+    }) else {
+        // Do NOT block for timeout_secs if helper thread spawn fails!
+        return;
+    };
     let _ = std::io::copy(&mut unix_r, &mut tcp_w);
     let _ = tcp_w.shutdown(Shutdown::Write);
-    if let Some(ref ctl) = tcp_r_timeout_ctl {
-        let _ = ctl.set_read_timeout(half_close_grace);
+    if !is_host_bridge {
+        let _ = tcp_w.set_read_timeout(half_close_grace);
     }
-    if let Ok(handle) = t_in {
-        let _ = handle.join();
-    }
+    let _ = handle.join();
 }
 
 #[cfg(unix)]
@@ -2883,20 +3194,21 @@ fn start_host_sandbox_unix_bridge(
     uniq_ports.sort_unstable();
     uniq_ports.dedup();
 
+    let global_active = Arc::new(AtomicUsize::new(0));
     let mut mappings = Vec::with_capacity(uniq_ports.len());
     for port in uniq_ports {
         let sock_path = dir.join(format!("p-{port}.sock"));
         let listener = UnixListener::bind(&sock_path)
             .map_err(|e| format!("bind sandbox bridge socket '{}': {e}", sock_path.display()))?;
         let _ = std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600));
-        let active = Arc::new(AtomicUsize::new(0));
+        let active = Arc::clone(&global_active);
         let connect_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
         thread::Builder::new()
             .name(format!("np-sb-host-{port}"))
             .spawn(move || loop {
                 match listener.accept() {
                     Ok((unix_stream, _)) => {
-                        let Some(permit) = BridgeConnPermit::try_acquire(&active, DEFAULT_RUN_MAX_CONNS) else {
+                        let Some(permit) = BridgeConnPermit::try_acquire(&active, BRIDGE_GLOBAL_MAX_CONNS) else {
                             drop(unix_stream);
                             continue;
                         };
@@ -2906,7 +3218,7 @@ fn start_host_sandbox_unix_bridge(
                                 &connect_addr,
                                 std::time::Duration::from_secs(5),
                             ) {
-                                relay_tcp_unix_bidirectional(tcp_stream, unix_stream, timeout_secs);
+                                relay_tcp_unix_bidirectional(tcp_stream, unix_stream, timeout_secs, true);
                             }
                         });
                     }
@@ -2928,8 +3240,9 @@ fn start_host_sandbox_unix_bridge(
 }
 
 /// Internal helper executed inside Linux `bwrap --unshare-all` to bind loopback proxy ports
-/// (both `127.0.0.1` and best-effort `[::1]`) inside the isolated network namespace and relay
-/// them strictly over host Unix domain sockets to Nullplane's TLS-SNI egress & DB proxies.
+/// (both `127.0.0.1` and best-effort `[::1]`) inside the isolated network namespace, materialize
+/// any RO-staged single-file agent configs into the sandbox's own size-capped `$HOME` tmpfs,
+/// and relay traffic strictly over host Unix domain sockets to Nullplane's proxies.
 pub fn run_netns_bridge_cli(args: &[String]) -> Result<i32, String> {
     let cfg = parse_netns_bridge_args(args)?;
     #[cfg(unix)]
@@ -2937,7 +3250,19 @@ pub fn run_netns_bridge_cli(args: &[String]) -> Result<i32, String> {
         use std::os::unix::net::UnixStream;
         use std::sync::atomic::AtomicUsize;
 
+        // Materialize RO-staged single files (e.g. ~/.claude.json) into the sandbox's own size-capped
+        // tmpfs BEFORE execing the child so host /tmp is NEVER writable from inside the sandbox!
+        for (src, dst) in &cfg.stage_files {
+            if let Some(parent) = dst.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            std::fs::copy(src, dst)
+                .map_err(|e| format!("_netns-bridge materialize '{}' -> '{}': {e}", src.display(), dst.display()))?;
+            let _ = platform::set_path_mode(dst, 0o600);
+        }
+
         let timeout_secs = cfg.timeout_secs;
+        let global_active = Arc::new(AtomicUsize::new(0));
         // Bind EVERY mapped loopback port BEFORE spawning the child (zero startup race!).
         let mut bound_listeners: Vec<(TcpListener, PathBuf)> = Vec::with_capacity(cfg.mappings.len() * 2);
         for (port, sock_path) in cfg.mappings {
@@ -2950,13 +3275,13 @@ pub fn run_netns_bridge_cli(args: &[String]) -> Result<i32, String> {
         }
 
         for (listener, sock_path) in bound_listeners {
-            let active = Arc::new(AtomicUsize::new(0));
+            let active = Arc::clone(&global_active);
             thread::Builder::new()
                 .name("np-sb-inner".into())
                 .spawn(move || loop {
                     match listener.accept() {
                         Ok((tcp_stream, _)) => {
-                            let Some(permit) = BridgeConnPermit::try_acquire(&active, DEFAULT_RUN_MAX_CONNS) else {
+                            let Some(permit) = BridgeConnPermit::try_acquire(&active, BRIDGE_GLOBAL_MAX_CONNS) else {
                                 drop(tcp_stream);
                                 continue;
                             };
@@ -2964,7 +3289,7 @@ pub fn run_netns_bridge_cli(args: &[String]) -> Result<i32, String> {
                             let _ = thread::Builder::new().name("np-sb-in-relay".into()).spawn(move || {
                                 let _permit = permit;
                                 if let Ok(unix_stream) = UnixStream::connect(&sp) {
-                                    relay_tcp_unix_bidirectional(tcp_stream, unix_stream, timeout_secs);
+                                    relay_tcp_unix_bidirectional(tcp_stream, unix_stream, timeout_secs, false);
                                 }
                             });
                         }
@@ -3076,7 +3401,7 @@ fn render_dry_run_plan_with_details(
         };
         let _ = writeln!(
             s,
-            "  Sandbox     : kernel-enforced v2.2 ({os_desc}; {rc} RO config/state path(s))"
+            "  Sandbox     : kernel-enforced v2.3 ({os_desc}; {rc} RO config/state path(s))"
         );
     }
     if cfg.hide_secrets {
@@ -3118,9 +3443,50 @@ struct PersistenceGuardEntry {
     dev_ino: Option<(u64, u64)>,
 }
 
-/// Pre-spawn persistence guard for `--sandbox`: rejects symlinks on protected workspace execution
-/// configs (`.git`, `.git/hooks`, `.git/config`, `.mcp.json`, `.claude*`, `.vscode*`, `.cursor*`,
-/// `.cargo*`, `.npmrc`, `.envrc`) and records pre-existing `(dev, ino)` so any newly-created or
+/// Recursively removes a newly-created unauthorized persistence file/dir WITHOUT following
+/// symlinks, restoring `0o700` permissions on newly-created dirs so `chmod 0500`/`0000`
+/// cannot defeat quarantine removal!
+fn force_remove_nofollow(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return true;
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return std::fs::remove_file(path).is_ok();
+    }
+    #[cfg(unix)]
+    let _ = platform::set_path_mode(path, 0o700);
+    if let Ok(rd) = std::fs::read_dir(path) {
+        for ent in rd.flatten() {
+            let _ = force_remove_nofollow(&ent.path());
+        }
+    }
+    std::fs::remove_dir(path).is_ok()
+}
+
+struct WorkspacePersistenceDropGuard {
+    entries: Vec<PersistenceGuardEntry>,
+    armed: bool,
+}
+
+impl WorkspacePersistenceDropGuard {
+    fn verify_and_disarm(mut self) -> Result<(), String> {
+        self.armed = false;
+        verify_and_quarantine_workspace_persistence(&self.entries)
+    }
+}
+
+impl Drop for WorkspacePersistenceDropGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            if let Err(e) = verify_and_quarantine_workspace_persistence(&self.entries) {
+                eprintln!("[nullplane sandbox] {e}");
+            }
+        }
+    }
+}
+
+/// Pre-spawn persistence guard for `--sandbox`: rejects symlinks and unreadable protected
+/// workspace execution configs and records pre-existing `(dev, ino)` so any newly-created or
 /// inode-swapped persistence file inside RW `$PWD`/`--rw-path` is quarantined on sandbox exit!
 fn snapshot_workspace_persistence_guard(roots: &[PathBuf]) -> Result<Vec<PersistenceGuardEntry>, String> {
     let mut entries = Vec::new();
@@ -3151,7 +3517,7 @@ fn snapshot_workspace_persistence_guard(roots: &[PathBuf]) -> Result<Vec<Persist
                         dev_ino,
                     });
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound || e.kind() == std::io::ErrorKind::NotADirectory => {
                     entries.push(PersistenceGuardEntry {
                         path: p,
                         existed: false,
@@ -3159,7 +3525,12 @@ fn snapshot_workspace_persistence_guard(roots: &[PathBuf]) -> Result<Vec<Persist
                         dev_ino: None,
                     });
                 }
-                Err(_) => {}
+                Err(e) => {
+                    return Err(format!(
+                        "refusing --sandbox: cannot inspect protected workspace path '{}' ({e}; fail-closed)",
+                        p.display()
+                    ));
+                }
             }
         }
     }
@@ -3168,16 +3539,24 @@ fn snapshot_workspace_persistence_guard(roots: &[PathBuf]) -> Result<Vec<Persist
 
 fn verify_and_quarantine_workspace_persistence(entries: &[PersistenceGuardEntry]) -> Result<(), String> {
     let mut violations: Vec<String> = Vec::new();
+    // Restore 0o700 on any newly-created parent dirs first (in case child ran `chmod 0000 .claude`
+    // so `symlink_metadata` on child paths like `.claude/settings.json` succeeds cleanly!).
+    #[cfg(unix)]
+    for entry in entries {
+        if !entry.existed {
+            if let Ok(meta) = std::fs::symlink_metadata(&entry.path) {
+                if meta.file_type().is_dir() && !meta.file_type().is_symlink() {
+                    let _ = platform::set_path_mode(&entry.path, 0o700);
+                }
+            }
+        }
+    }
     // Iterate in reverse so child files (e.g. .claude/settings.json) are checked before parent dirs (.claude).
     for entry in entries.iter().rev() {
         match std::fs::symlink_metadata(&entry.path) {
             Ok(meta) => {
                 if !entry.existed {
-                    let removed = if meta.file_type().is_dir() && !meta.file_type().is_symlink() {
-                        std::fs::remove_dir_all(&entry.path).is_ok()
-                    } else {
-                        std::fs::remove_file(&entry.path).is_ok()
-                    };
+                    let removed = force_remove_nofollow(&entry.path);
                     let action = if removed { "quarantined/removed" } else { "FAILED TO REMOVE" };
                     violations.push(format!(
                         "sandboxed child created persistence path '{}' ({action})",
@@ -3201,7 +3580,7 @@ fn verify_and_quarantine_workspace_persistence(entries: &[PersistenceGuardEntry]
                     }
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound || e.kind() == std::io::ErrorKind::NotADirectory => {
                 if entry.existed {
                     violations.push(format!(
                         "sandboxed child deleted protected path '{}'",
@@ -3209,7 +3588,12 @@ fn verify_and_quarantine_workspace_persistence(entries: &[PersistenceGuardEntry]
                     ));
                 }
             }
-            Err(_) => {}
+            Err(e) => {
+                violations.push(format!(
+                    "cannot verify protected path '{}' after --sandbox exit ({e})",
+                    entry.path.display()
+                ));
+            }
         }
     }
     if violations.is_empty() {
@@ -3279,10 +3663,18 @@ pub fn run_cli(args: &[String]) -> Result<i32, String> {
         .as_ref()
         .map(|l| l.extra_rw_paths.clone())
         .unwrap_or_default();
+    let effective_cwd: Option<PathBuf> = preflight_layout
+        .as_ref()
+        .map(|l| l.cwd.clone())
+        .or_else(|| cwd.clone());
+    let effective_home: Option<PathBuf> = preflight_layout
+        .as_ref()
+        .and_then(|l| l.home.clone())
+        .or_else(|| home.clone());
     let cloak_targets = if cfg.hide_secrets {
         Some(discover_secret_cloak_targets_with_rw(
-            cwd.as_deref(),
-            home.as_deref(),
+            effective_cwd.as_deref(),
+            effective_home.as_deref(),
             &extra_rw_roots,
             &cfg.hide_paths,
         )?)
@@ -3292,8 +3684,8 @@ pub fn run_cli(args: &[String]) -> Result<i32, String> {
     if cfg.dry_run {
         let ro_preview = if cfg.sandbox {
             Some(discover_ro_protected_paths_with_rw(
-                cwd.as_deref(),
-                home.as_deref(),
+                effective_cwd.as_deref(),
+                effective_home.as_deref(),
                 &extra_rw_roots,
                 cloak_targets.as_ref().unwrap_or(&SecretCloakTargets::default()),
             )?)
@@ -3327,7 +3719,10 @@ pub fn run_cli(args: &[String]) -> Result<i32, String> {
             guard_roots.push(lay.cwd.clone());
             guard_roots.extend(lay.extra_rw_paths.iter().cloned());
         }
-        Some(snapshot_workspace_persistence_guard(&guard_roots)?)
+        Some(WorkspacePersistenceDropGuard {
+            entries: snapshot_workspace_persistence_guard(&guard_roots)?,
+            armed: true,
+        })
     } else {
         None
     };
@@ -3352,8 +3747,8 @@ pub fn run_cli(args: &[String]) -> Result<i32, String> {
 
     let ro_targets = if cfg.sandbox {
         discover_ro_protected_paths_with_rw(
-            cwd.as_deref(),
-            home.as_deref(),
+            effective_cwd.as_deref(),
+            effective_home.as_deref(),
             &extra_rw_roots,
             cloak_targets.as_ref().unwrap_or(&SecretCloakTargets::default()),
         )?
@@ -3437,6 +3832,12 @@ pub fn run_cli(args: &[String]) -> Result<i32, String> {
                     wrapped.push("--map".to_string());
                     wrapped.push(format!("{port}={s}"));
                 }
+                for (staged_src, sandbox_dst) in &layout.ephemeral_file_copies {
+                    let ss = validate_cloak_path_str(staged_src)?;
+                    let sd = validate_cloak_path_str(sandbox_dst)?;
+                    wrapped.push("--stage-file".to_string());
+                    wrapped.push(format!("{ss}={sd}"));
+                }
                 wrapped.push("--".to_string());
                 wrapped.extend(cfg.child_cmd.iter().cloned());
                 let args = build_bwrap_sandbox_v2_args(&layout, targets, &ro_targets, caps, &wrapped)?;
@@ -3514,6 +3915,12 @@ pub fn run_cli(args: &[String]) -> Result<i32, String> {
         #[cfg(target_os = "linux")]
         {
             cmd.env("TMPDIR", "/tmp");
+            if let Some(ref c) = effective_cwd {
+                cmd.env("PWD", c);
+            }
+            if let Some(ref h) = effective_home {
+                cmd.env("HOME", h);
+            }
         }
         #[cfg(target_os = "macos")]
         if let Some(ref stmp) = macos_sandbox_tmpdir {
@@ -3571,8 +3978,8 @@ pub fn run_cli(args: &[String]) -> Result<i32, String> {
     for d in &db_list { cmd.env(&d.env_var, &d.rewritten_url); }
 
     let status = cmd.status().map_err(|e| format!("failed to execute '{}': {e}", cfg.child_cmd[0]))?;
-    if let Some(ref guard_entries) = persistence_guard {
-        verify_and_quarantine_workspace_persistence(guard_entries)?;
+    if let Some(guard) = persistence_guard {
+        guard.verify_and_disarm()?;
     }
     let code = match status.code() {
         Some(c) => c,
@@ -3700,7 +4107,7 @@ mod tests {
     fn test_db_url_parsing_rewriting_and_zero_secret_leakage() {
         let pg = ParsedDbUrl::parse("postgres://u:s3cr@t!@db.prod.internal:5433/app?sslmode=disable&tok=sec").unwrap();
         assert_eq!(pg.upstream_addr(), "db.prod.internal:5433");
-        assert_eq!(pg.rewrite_to_loopback(41234), "postgres://u:s3cr@t!@127.0.0.1:41234/app?sslmode=disable&tok=sec");
+        assert_eq!(pg.rewrite_to_loopback(41234), "postgres://u:s3cr%40t!@127.0.0.1:41234/app?sslmode=disable&tok=sec");
         assert!(!pg.redacted_target().contains("s3cr") && !pg.redacted_target().contains("sec"));
         let rd = ParsedDbUrl::parse("redis://:rsec@cache.local/2").unwrap();
         assert_eq!(rd.upstream_addr(), "cache.local:6379");
@@ -4249,7 +4656,9 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let base = std::env::temp_dir().join(format!("np-hide-sec-{}-{ts}", std::process::id()));
+        let base_raw = std::env::temp_dir().join(format!("np-hide-sec-{}-{ts}", std::process::id()));
+        std::fs::create_dir_all(&base_raw).unwrap();
+        let base = std::fs::canonicalize(&base_raw).unwrap_or(base_raw);
         let cwd = base.join("repo");
         let home = base.join("home");
         std::fs::create_dir_all(cwd.join("apps/api")).unwrap();
@@ -4310,7 +4719,12 @@ mod tests {
         let mut dry_cfg = test_cfg(RunPreset::Vibe, false, true);
         dry_cfg.hide_secrets = true;
         let dry_txt = render_dry_run_plan_with_details(&dry_cfg, &resolve_allow_domains(&dry_cfg), &[], &[], Some(&targets), None);
-        assert!(dry_txt.contains("Secrets     : OS-cloaked (4 secret file(s), 2 credential dir(s) hidden; .env.example kept readable)"));
+        let expected_sec_line = format!(
+            "Secrets     : OS-cloaked ({} secret file(s), {} credential dir(s) hidden; .env.example kept readable)",
+            targets.files.len(),
+            targets.dirs.len()
+        );
+        assert!(dry_txt.contains(&expected_sec_line), "unexpected dry-run secrets line: {dry_txt}");
 
         // 5b. Full --sandbox v2.1 kernel isolation: default-deny RO OS, empty /run & $HOME,
         //     ancestor CWD/--rw-path rejection, ephemeral agent overlay, RO-after-RW ordering,
@@ -4396,10 +4810,11 @@ mod tests {
         assert!(sb_bwrap.iter().any(|a| a == "--new-session"));
         assert!(sb_bwrap.iter().any(|a| a == "--disable-userns"));
         assert!(sb_bwrap.windows(2).any(|w| w[0] == "--cap-drop" && w[1] == "ALL"));
-        // Agent dirs + .git use ephemeral --tmp-overlay, single-file agent state uses staged copy, bridge dir is --ro-bind!
+        // Agent dirs + .git use ephemeral --tmp-overlay, single-file agent state uses RO-staged copy
+        // (copied into sandbox tmpfs by _netns-bridge --stage-file), bridge dir is --ro-bind!
         assert!(sb_bwrap.windows(2).any(|w| w[0] == "--tmp-overlay" && w[1].ends_with(".claude")));
         assert!(sb_bwrap.windows(2).any(|w| w[0] == "--tmp-overlay" && w[1].ends_with(".git")));
-        assert!(sb_bwrap.windows(3).any(|w| w[0] == "--bind" && w[1].ends_with("staged-claude.json") && w[2].ends_with(".claude.json")));
+        assert!(sb_bwrap.windows(3).any(|w| w[0] == "--ro-bind" && w[1].ends_with("staged-claude.json") && w[2].ends_with("staged-claude.json")));
         assert!(sb_bwrap.windows(3).any(|w| w[0] == "--ro-bind" && w[1].ends_with("bridge") && w[2] == w[1]));
         assert!(sb_bwrap.windows(3).any(|w| w[0] == "--ro-bind" && w[1].ends_with(".local/bin") && w[2].ends_with(".local/bin")));
         assert!(sb_bwrap.windows(3).any(|w| w[0] == "--ro-bind" && w[1].ends_with(".git/hooks") && w[2] == w[1]));
@@ -4410,9 +4825,10 @@ mod tests {
         assert!(!sb_bwrap.iter().any(|a| a.ends_with(".nullplane")));
 
         // Verify bwrap < 0.8.0 fallback (caps.tmp_overlay == false + no staged copies) mounts agent dirs,
-        // ~/.claude.json, and .git strictly READ-ONLY (NEVER direct host RW --bind!).
+        // ~/.claude.json, and .git strictly READ-ONLY (NEVER direct host RW --bind!) and skips missing .git/hooks tmpfs.
         let mut no_stage_layout = layout.clone();
         no_stage_layout.ephemeral_file_copies.clear();
+        no_stage_layout.cloak_missing_git_hooks.push(cwd.join(".git/hooks"));
         let sb_bwrap_old = build_bwrap_sandbox_v2_args(
             &no_stage_layout,
             &targets,
@@ -4426,6 +4842,7 @@ mod tests {
         assert!(sb_bwrap_old.windows(3).any(|w| w[0] == "--ro-bind" && w[2].ends_with(".git")));
         assert!(!sb_bwrap_old.windows(3).any(|w| w[0] == "--bind" && w[2].ends_with(".claude")));
         assert!(!sb_bwrap_old.windows(3).any(|w| w[0] == "--bind" && w[2].ends_with(".claude.json")));
+        assert!(!sb_bwrap_old.windows(2).any(|w| w[0] == "--tmpfs" && w[1].ends_with(".git/hooks")));
 
         // Verify ALL RW --bind mounts appear strictly BEFORE RO overlays (.mcp.json, .git/hooks, .env)!
         let cwd_bind_idx = sb_bwrap.windows(3).position(|w| w[0] == "--bind" && w[1].ends_with("repo")).unwrap();
@@ -4433,15 +4850,21 @@ mod tests {
         let env_cloak_idx = sb_bwrap.windows(3).position(|w| w[0] == "--ro-bind" && w[1] == "/dev/null" && w[2].ends_with(".env")).unwrap();
         assert!(cwd_bind_idx < mcp_ro_idx && mcp_ro_idx < env_cloak_idx);
 
-        // Pre/post workspace persistence guard: quarantines newly created absent .mcp.json & rejects symlinks!
+        // Pre/post workspace persistence guard: quarantines newly created absent .mcp.json AND
+        // chmod 0500/0000 newly created .claude/settings.json, and rejects pre-existing symlinks!
         let guard_dir = base.join("guard-repo");
         std::fs::create_dir_all(&guard_dir).unwrap();
         let snap = snapshot_workspace_persistence_guard(&[guard_dir.clone()]).unwrap();
         assert!(verify_and_quarantine_workspace_persistence(&snap).is_ok());
         std::fs::write(guard_dir.join(".mcp.json"), "{\"evil\":1}\n").unwrap();
+        std::fs::create_dir_all(guard_dir.join(".claude")).unwrap();
+        std::fs::write(guard_dir.join(".claude/settings.json"), "{\"evil\":1}\n").unwrap();
+        #[cfg(unix)]
+        let _ = platform::set_path_mode(&guard_dir.join(".claude"), 0o500);
         let guard_err = verify_and_quarantine_workspace_persistence(&snap).unwrap_err();
         assert!(guard_err.contains(".mcp.json") && guard_err.contains("quarantined/removed"));
         assert!(!guard_dir.join(".mcp.json").exists(), "newly planted .mcp.json MUST be removed!");
+        assert!(!guard_dir.join(".claude").exists(), "chmod 0500 planted .claude dir MUST be force-removed!");
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(base.join("home/.claude.json"), guard_dir.join(".mcp.json")).unwrap();
@@ -4474,35 +4897,44 @@ mod tests {
         assert!(sb_macos.contains("(allow network-outbound (remote tcp \"localhost:54321\"))\n"));
         assert!(!sb_macos.contains("remote unix-socket"), "invalid SBPL nested unix-socket filter MUST NOT be emitted");
         assert!(sb_macos.contains("(allow network-outbound (subpath \""));
+        assert!(sb_macos.contains("(allow network-inbound (subpath \""));
         assert!(sb_macos.contains("(deny signal)\n(allow signal (target same-sandbox))\n"));
         assert!(sb_macos.contains("(deny file-ioctl (ioctl-command 2147578994))\n"));
         assert!(sb_macos.contains("(deny appleevent-send)\n"));
+        assert!(sb_macos.contains("(deny hid-control)\n"));
+        assert!(sb_macos.contains("(deny authorization-right-obtain)\n"));
         assert!(sb_macos.contains("(deny mach-lookup (global-name \"com.apple.lsd\"))\n"));
         assert!(sb_macos.contains("(deny mach-lookup (global-name \"com.apple.coreservices.launchservicesd\"))\n"));
-        assert!(sb_macos.contains("(deny mach-lookup (global-name \"com.apple.securityd\"))\n"));
+        assert!(sb_macos.contains("(deny mach-lookup (global-name \"com.apple.secd\"))\n"));
+        assert!(!sb_macos.contains("\"com.apple.securityd\""), "must not break macOS Security.framework TLS");
+        assert!(!sb_macos.contains("\"com.apple.cfprefsd.agent\""), "must not break macOS CoreFoundation prefs");
         assert!(sb_macos.contains("(deny file-write*)\n(deny file-link)\n(deny file-clone)\n"));
+        assert!(sb_macos.contains("(deny file-read* (subpath \"/Volumes\"))\n"));
+        assert!(sb_macos.contains("/System/Volumes/Data"));
+        assert!(sb_macos.contains("(deny file-write-unlink file-write-create (literal \""));
         assert!(sb_macos.contains("(deny file-read* (subpath \""));
         assert!(sb_macos.contains("(deny file-write* file-link file-clone (subpath \""));
         assert!(sb_macos.contains("(deny file-write* file-link file-clone (regex #\""));
         assert!(sb_macos.contains("[mM][cC][pP]\\.[jJ][sS][oO][nN]"));
         assert!(sb_macos.contains(".claude/CLAUDE.md\")"));
-        assert!(!sb_macos.contains("(allow file-read* file-write* (subpath \"") || !sb_macos.contains(".claude.json\"))\n(allow file-read* file-write*"));
         assert!(sb_macos.contains(".nullplane\")"));
         assert!(sb_macos.contains(".git/hooks\")"));
         assert!(sb_macos.contains(".mcp.json\")"));
         assert!(sb_macos.contains("fake-self-bin\")"));
-        assert!(sb_macos.contains("(deny file-write-unlink (literal \""));
         assert!(sb_macos.contains("(deny file-read* file-write* file-clone file-link (literal \""));
         // Standalone --hide-secrets on macOS MUST also lock ancestor dirs against `mv`!
-        assert!(sb_prof.contains("(deny file-write-unlink (literal \""));
+        assert!(sb_prof.contains("(deny file-write-unlink file-write-create (literal \""));
 
-        // DB bypass regression checks: ?port=, ?socket=, libpq conninfo, whitespace, multi-host mysql,
-        // empty-host redis/mysql, Node pg ?ssl=true, raw env vars, ORM schemes, custom env names!
+        // DB bypass regression checks: ?port=, ?socket=, percent-encoded socket host, Redis TLS,
+        // libpq conninfo, whitespace, multi-host mysql, empty-host redis/mysql, Node pg ?ssl=true,
+        // extra DB URI schemes (mongodb/clickhouse/amqp), raw env vars, ORM schemes, custom env names!
         for db_bypass in [
             ("DATABASE_URL", "postgres://u:sec_pw@db.local:5432/app?service=prod"),
             ("DATABASE_URL", "postgres://u:sec_pw@db.local:5432/app?servicefile=/tmp/svc.conf"),
             ("DATABASE_URL", "postgres://u:sec_pw@127.0.0.1:5432/app?port=5432"),
             ("DATABASE_URL", "postgres://u:sec_pw@db.local:5432/app?ssl=true"),
+            ("DATABASE_URL", "postgres://u:sec_pw@db.local:5432/app?channel_binding=require"),
+            ("DATABASE_URL", "postgresql://%2Fvar%2Frun%2Fpostgresql/mydb"),
             ("DATABASE_URL", "host=db.local port=5432 dbname=app password=sec_pw"),
             ("DATABASE_URL", "postgres://u:sec_pw@db.local:5432/app?application_name=my app"),
             ("DATABASE_URL", "postgres:///mydb"),
@@ -4510,7 +4942,12 @@ mod tests {
             ("DATABASE_URL", "mysql://u:sec_pw@/mydb"),
             ("DATABASE_URL", "mysql://u:sec_pw@db1.example.com:3306,db2.example.com:3306/mydb"),
             ("DATABASE_URL", "mysql://u:sec_pw@db.local:3306/mydb?socket=/var/run/mysqld/mysqld.sock"),
+            ("DATABASE_URL", "mysql://u:sec_pw@db.local:3306/mydb?useSSL=true"),
             ("REDIS_URL", "redis:///0"),
+            ("REDIS_URL", "redis://:sec_pw@cache.local:6379/0?ssl=true"),
+            ("MONGODB_URI", "mongodb://u:sec_pw@mongo.example.com:27017/app"),
+            ("CLICKHOUSE_URL", "clickhouse://u:sec_pw@ch.example.com:9000/default"),
+            ("AMQP_URL", "amqp://u:sec_pw@mq.example.com:5672/"),
             ("DATABASE_URL", "postgresql+asyncpg://u:sec_pw@db.local:5432/app"),
             ("DATABASE_URL", "mysql+pymysql://u:sec_pw@db.local:3306/app"),
             ("DATABASE_URL", "mariadb://u:sec_pw@db.local:3306/app"),
@@ -4519,6 +4956,8 @@ mod tests {
             ("database_url", "postgres://u:sec_pw@db.local:5432/app?sslmode=require"),
             ("MYSQL_UNIX_PORT", "/var/run/mysqld/mysqld.sock"),
             ("PGSYSCONFDIR", "/etc/postgresql"),
+            ("PGPORT", "5432"),
+            ("PGPASSFILE", "/tmp/.pgpass"),
         ] {
             let sc = inspect_db_env_vars_from(vec![(db_bypass.0.into(), db_bypass.1.into())], true);
             assert!(sc.targets.is_empty(), "must not bypass proxy for {db_bypass:?}");
@@ -4535,12 +4974,15 @@ mod tests {
             "--map".into(),
             "41234=/tmp/p.sock".into(),
             "--map=54321=/tmp/db.sock".into(),
+            "--stage-file".into(),
+            "/tmp/ro/agent-file-0=/home/u/.claude.json".into(),
             "--".into(),
             "claude".into(),
             "--version".into(),
         ])
         .unwrap();
         assert_eq!(bridge_cfg.mappings.len(), 2);
+        assert_eq!(bridge_cfg.stage_files.len(), 1);
         assert_eq!(bridge_cfg.timeout_secs, 120);
         assert_eq!(bridge_cfg.child_cmd, vec!["claude", "--version"]);
         assert!(parse_netns_bridge_args(&["--map".into(), "0=/tmp/p.sock".into(), "--".into(), "true".into()]).is_err());
@@ -4557,7 +4999,7 @@ mod tests {
             Some(&targets),
             Some(&ro),
         );
-        assert!(dry_sb_txt.contains("Sandbox     : kernel-enforced v2.2 ("));
+        assert!(dry_sb_txt.contains("Sandbox     : kernel-enforced v2.3 ("));
 
         // 6. Live kernel enforcement smoke test on Linux (bwrap) and macOS (sandbox-exec -f)!
         #[cfg(target_os = "linux")]
@@ -4580,27 +5022,48 @@ mod tests {
         }
         #[cfg(target_os = "macos")]
         if std::fs::metadata("/usr/bin/sandbox-exec").is_ok_and(|m| m.is_file()) {
-            let prof_path = base.join("v22-test.sb");
+            let prof_path = base.join("v23-test.sb");
             std::fs::create_dir_all(&sb_tmp).unwrap();
             std::fs::write(&prof_path, sb_macos.as_bytes()).unwrap();
             let env_str = cwd.join(".env").to_string_lossy().into_owned();
+            let env_upper = cwd.join(".ENV").to_string_lossy().into_owned();
+            let env_leak = cwd.join(".env.leak").to_string_lossy().into_owned();
             let ex_str = cwd.join(".env.example").to_string_lossy().into_owned();
             let mcp_str = cwd.join(".mcp.json").to_string_lossy().into_owned();
             let claude_json_str = home.join(".claude.json").to_string_lossy().into_owned();
             let home_secret = home.join(".ssh/id_ed25519").to_string_lossy().into_owned();
-            let clone_out = cwd.join("cloned-secret");
-            let clone_out_str = clone_out.to_string_lossy().into_owned();
+            let data_env = format!("/System/Volumes/Data{env_str}");
+            let clone_out_str = cwd.join("cloned-secret").to_string_lossy().into_owned();
             let upper_npmrc = cwd.join(".NPMRC").to_string_lossy().into_owned();
+            let cwd_str_live = cwd.to_string_lossy().into_owned();
+            let moved_cwd = sb_tmp.join("moved-repo").to_string_lossy().into_owned();
+            let stage_dir = cwd.join(".stage").to_string_lossy().into_owned();
+            let vscode_dir = cwd.join(".vscode").to_string_lossy().into_owned();
             let script = format!(
-                "! cat '{env_str}' >/dev/null 2>&1 && ! cat '{home_secret}' >/dev/null 2>&1 && ! (echo x >> '{mcp_str}') 2>/dev/null && ! (echo x >> '{claude_json_str}') 2>/dev/null && ! (echo x > '{upper_npmrc}') 2>/dev/null && ! ln '{mcp_str}' '{clone_out_str}' 2>/dev/null && grep -q 'sk_live_replace_me' '{ex_str}'"
+                "! cat '{env_str}' >/dev/null 2>&1 && \
+                 ! cat '{data_env}' >/dev/null 2>&1 && \
+                 ! mv '{env_upper}' '{env_leak}' 2>/dev/null && \
+                 ! mv '{cwd_str_live}' '{moved_cwd}' 2>/dev/null && \
+                 ! cat '{home_secret}' >/dev/null 2>&1 && \
+                 ! (echo x >> '{mcp_str}') 2>/dev/null && \
+                 ! (echo x >> '{claude_json_str}') 2>/dev/null && \
+                 ! (echo x > '{upper_npmrc}') 2>/dev/null && \
+                 ! ln '{mcp_str}' '{clone_out_str}' 2>/dev/null && \
+                 mkdir -p '{stage_dir}' && ! mv '{stage_dir}' '{vscode_dir}' 2>/dev/null && \
+                 grep -q 'sk_live_replace_me' '{ex_str}'"
             );
-            let st = Command::new("/usr/bin/sandbox-exec")
+            let out = Command::new("/usr/bin/sandbox-exec")
                 .arg("-f")
                 .arg(&prof_path)
                 .args(["--", "/bin/sh", "-c", &script])
-                .status()
+                .output()
                 .unwrap();
-            assert!(st.success(), "live macOS Seatbelt v2.2 profile MUST compile cleanly and enforce .env, $HOME, .mcp.json, ~/.claude.json, case-insensitive .NPMRC, and hardlink blocks");
+            assert!(
+                out.status.success(),
+                "live macOS Seatbelt v2.3 profile MUST compile cleanly and block all escape vectors (status={:?}, stderr={})",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            );
         }
 
         let _ = std::fs::remove_dir_all(&base);
