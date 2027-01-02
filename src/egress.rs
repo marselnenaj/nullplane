@@ -128,6 +128,7 @@ pub struct EgressConfig {
     pub listen: String,
     pub mode: EgressMode,
     pub allow_domains: Vec<String>,
+    pub deny_domains: Vec<String>,
     pub allow_ports: Vec<u16>,
     pub allow_ports_explicit: bool,
     pub require_tls: bool,
@@ -148,6 +149,7 @@ impl Default for EgressConfig {
             listen: String::new(),
             mode: EgressMode::Enforce,
             allow_domains: Vec::new(),
+            deny_domains: Vec::new(),
             allow_ports: vec![443, 80],
             allow_ports_explicit: false,
             require_tls: true,
@@ -276,6 +278,7 @@ pub struct EgressRuntimeState {
     pub cfg: EgressConfig,
     pub policy: Option<SovereignPolicy>,
     pub allow_domains: Vec<String>,
+    pub deny_domains: Vec<String>,
     pub allow_ports: Vec<u16>,
     pub require_tls: bool,
     pub block_ech: bool,
@@ -362,6 +365,18 @@ impl EgressRuntimeState {
             }
         }
 
+        // Normalize and validate explicit deny_domains (always takes precedence over allow_domains).
+        let mut deny_domains = Vec::new();
+        for d in &cfg.deny_domains {
+            let norm = d.trim().to_ascii_lowercase();
+            if !is_valid_policy_domain_suffix(&norm) {
+                return Err(format!("invalid deny_domains entry '{d}'"));
+            }
+            if !deny_domains.iter().any(|existing| existing == &norm) {
+                deny_domains.push(norm);
+            }
+        }
+
         // Effective ports: if CLI didn't pass `--allow-ports` and policy sets `egress_allow_ports`,
         // use policy ports; if both set, merge (dedup, capped at 32); else use CLI/default ports.
         let mut allow_ports: Vec<u16> = Vec::new();
@@ -424,6 +439,7 @@ impl EgressRuntimeState {
             cfg,
             policy,
             allow_domains,
+            deny_domains,
             allow_ports,
             require_tls,
             block_ech,
@@ -539,16 +555,16 @@ fn interleave_addrs_happy_eyeballs(addrs: &[SocketAddr]) -> Vec<SocketAddr> {
 }
 
 pub fn egress_usage_line() -> &'static str {
-    "  nullplane egress       --listen <addr> [--mode enforce|shadow] [--allow-domains <d1,d2,...>] [--allow-ports <443,80,...>] [--require-tls|--allow-raw-connect] [--block-ech|--allow-ech] [--allow-private] [--policy <rules.conf>] [--audit-log <audit.jsonl>] [--max-conns <1..=1024>] [--timeout-secs <1..=3600>]"
+    "  nullplane egress       --listen <addr> [--mode enforce|shadow] [--allow-domains <d1,d2,...>] [--deny-domains <d1,d2,...>] [--allow-ports <443,80,...>] [--require-tls|--allow-raw-connect] [--block-ech|--allow-ech] [--allow-private] [--policy <rules.conf>] [--audit-log <audit.jsonl>] [--max-conns <1..=1024>] [--timeout-secs <1..=3600>]"
 }
 
-fn parse_domains_arg(spec: &str, out: &mut Vec<String>) -> Result<(), String> {
+fn parse_domains_arg(flag: &str, spec: &str, out: &mut Vec<String>) -> Result<(), String> {
     let mut added = 0usize;
     for raw in spec.split(',') {
         let part = raw.trim().to_ascii_lowercase();
         if part.is_empty() || !is_valid_policy_domain_suffix(&part) {
             return Err(format!(
-                "invalid --allow-domains entry '{raw}' (expected DNS hostname suffix without wildcards, schemes, ports, or IP literals)"
+                "invalid {flag} entry '{raw}' (expected DNS hostname suffix without wildcards, schemes, ports, or IP literals)"
             ));
         }
         if !out.iter().any(|existing| existing == &part) {
@@ -557,7 +573,7 @@ fn parse_domains_arg(spec: &str, out: &mut Vec<String>) -> Result<(), String> {
         added += 1;
     }
     if added == 0 {
-        return Err("--allow-domains requires at least one domain".into());
+        return Err(format!("{flag} requires at least one domain"));
     }
     Ok(())
 }
@@ -625,7 +641,14 @@ pub fn parse_egress_args(args: &[String]) -> Result<Option<EgressConfig>, String
                 let v = args
                     .get(i)
                     .ok_or("missing domain list after --allow-domains")?;
-                parse_domains_arg(v, &mut cfg.allow_domains)?;
+                parse_domains_arg("--allow-domains", v, &mut cfg.allow_domains)?;
+            }
+            "--deny-domains" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or("missing domain list after --deny-domains")?;
+                parse_domains_arg("--deny-domains", v, &mut cfg.deny_domains)?;
             }
             "--allow-ports" => {
                 i += 1;
@@ -727,7 +750,9 @@ pub fn parse_egress_args(args: &[String]) -> Result<Option<EgressConfig>, String
                 } else if let Some(v) = other.strip_prefix("--mode=") {
                     cfg.mode = EgressMode::parse(v)?;
                 } else if let Some(v) = other.strip_prefix("--allow-domains=") {
-                    parse_domains_arg(v, &mut cfg.allow_domains)?;
+                    parse_domains_arg("--allow-domains", v, &mut cfg.allow_domains)?;
+                } else if let Some(v) = other.strip_prefix("--deny-domains=") {
+                    parse_domains_arg("--deny-domains", v, &mut cfg.deny_domains)?;
                 } else if let Some(v) = other.strip_prefix("--allow-ports=") {
                     parse_ports_arg(v, &mut cli_ports, &mut cli_ports_total)?;
                     cfg.allow_ports_explicit = true;
@@ -1929,7 +1954,22 @@ fn evaluate_and_resolve_target(
         });
     }
 
-    // 2. Domain allowlist check (rejects raw IP literals when allow_domains is active!).
+    // 2a. Explicit domain denylist check (always takes precedence over allow_domains,
+    //     e.g. blocking telemetry subdomains like `ab.chatgpt.com` or `s-cdn.anthropic.com`
+    //     even when a parent domain is allowed).
+    if !st.deny_domains.is_empty()
+        && target.ip_literal.is_none()
+        && domain_matches_allowlist(&target.host_norm, &st.deny_domains)
+    {
+        first_violation.get_or_insert(TargetBlock {
+            category: BlockCategory::Domain,
+            threat: "egress_domain_denied",
+            detail: format!("destination domain '{}' is blocked by deny_domains", target.host_norm),
+            severity: 9,
+        });
+    }
+
+    // 2b. Domain allowlist check (rejects raw IP literals when allow_domains is active!).
     if !st.allow_domains.is_empty() {
         if target.ip_literal.is_some() {
             first_violation.get_or_insert(TargetBlock {
@@ -2408,6 +2448,15 @@ fn handle_connect_tunnel(
                                         req.target.host_norm, sni
                                     ),
                                 )),
+                                Some(ref sni)
+                                    if !st.deny_domains.is_empty()
+                                        && domain_matches_allowlist(sni, &st.deny_domains) =>
+                                {
+                                    Err((
+                                        "egress_domain_denied",
+                                        format!("TLS SNI '{}' is blocked by deny_domains", sni),
+                                    ))
+                                }
                                 Some(ref sni)
                                     if !st.allow_domains.is_empty()
                                         && !domain_matches_allowlist(sni, &st.allow_domains) =>
@@ -5866,5 +5915,66 @@ mod tests {
             s.read_to_end(&mut reply).unwrap();
             assert_eq!(reply, b"250 OK\r\n");
         }
+    }
+
+    #[test]
+    fn test_egress_deny_domains_overrides_allowlist_and_blocks_telemetry_subdomains() {
+        let parsed = parse_egress_args(&[
+            "--listen".into(),
+            "127.0.0.1:0".into(),
+            "--allow-domains".into(),
+            "chatgpt.com,anthropic.com".into(),
+            "--deny-domains=ab.chatgpt.com,s-cdn.anthropic.com".into(),
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(parsed.allow_domains, vec!["chatgpt.com", "anthropic.com"]);
+        assert_eq!(parsed.deny_domains, vec!["ab.chatgpt.com", "s-cdn.anthropic.com"]);
+
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let pa = l.local_addr().unwrap();
+        let st = Arc::new(
+            EgressRuntimeState::new(EgressConfig {
+                listen: pa.to_string(),
+                allow_domains: vec!["chatgpt.com".into(), "anthropic.com".into()],
+                deny_domains: vec!["ab.chatgpt.com".into(), "s-cdn.anthropic.com".into()],
+                timeout_secs: 5,
+                ..EgressConfig::default()
+            })
+            .unwrap(),
+        );
+        let st_bg = Arc::clone(&st);
+        thread::spawn(move || {
+            let _ = run_egress_proxy_with_listener(l, st_bg);
+        });
+
+        let send_raw = |raw: &str| -> String {
+            let mut s = TcpStream::connect(pa).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            s.write_all(raw.as_bytes()).unwrap();
+            let mut out = String::new();
+            let _ = s.read_to_string(&mut out);
+            out
+        };
+
+        // Denied subdomains MUST be rejected 403 even though parent domains are in allow_domains!
+        for denied in ["ab.chatgpt.com", "sub.ab.chatgpt.com", "s-cdn.anthropic.com"] {
+            let resp = send_raw(&format!(
+                "CONNECT {denied}:443 HTTP/1.1\r\nHost: {denied}:443\r\n\r\n"
+            ));
+            assert!(
+                resp.starts_with("HTTP/1.1 403"),
+                "expected 403 for denied subdomain {denied}, got: {resp:?}"
+            );
+            let http_resp = send_raw(&format!(
+                "GET http://{denied}/collect HTTP/1.1\r\nHost: {denied}\r\nConnection: close\r\n\r\n"
+            ));
+            assert!(
+                http_resp.starts_with("HTTP/1.1 403"),
+                "expected 403 for plain HTTP to denied subdomain {denied}, got: {http_resp:?}"
+            );
+        }
+        let snap = st.stats_snapshot();
+        assert!(snap.connect_blocked >= 3 && snap.http_blocked >= 3 && snap.domain_blocked >= 6);
     }
 }

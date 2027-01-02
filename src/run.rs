@@ -46,6 +46,42 @@ const VIBE_DOMAINS: &[&str] = &[
 const STRICT_DOMAINS: &[&str] = &[
     "api.anthropic.com", "api.openai.com", "generativelanguage.googleapis.com", "api.x.ai",
 ];
+/// Known AI-provider and developer telemetry hosts denied by default in `nullplane run`
+/// (takes precedence over parent-domain allowlist entries like `chatgpt.com` or `github.com`,
+/// or user `--allow-host googleapis.com` / `anthropic.com`, unless `--allow-telemetry` is set).
+const DEFAULT_TELEMETRY_DENY_DOMAINS: &[&str] = &[
+    // Anthropic third-party / hidden telemetry & error reporting
+    "s-cdn.anthropic.com",
+    "statsigapi.net",
+    "api.statsig.com",
+    "events.statsigapi.net",
+    "sentry.io",
+    "sift.com",
+    "api.segment.io",
+    "cdn.segment.com",
+    // Google Clearcut / Firebase / client telemetry
+    "play.googleapis.com",
+    "firebaselogging-pa.googleapis.com",
+    "clientmetrics-pa.googleapis.com",
+    // OpenAI / ChatGPT analytics subdomains
+    "ab.chatgpt.com",
+    "oai-analytics.openai.com",
+    // GitHub & common developer telemetry collectors
+    "collector.github.com",
+    "telemetry.individual.githubcopilot.com",
+];
+/// Standard client opt-out environment variables injected into spawned agents by default
+/// (disabled when `--allow-telemetry` is passed).
+const TELEMETRY_OPTOUT_ENV_VARS: &[(&str, &str)] = &[
+    ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
+    ("DISABLE_TELEMETRY", "1"),
+    ("DISABLE_ERROR_REPORTING", "1"),
+    ("DISABLE_BUG_COMMAND", "1"),
+    ("OTEL_SDK_DISABLED", "true"),
+    ("GEMINI_TELEMETRY_ENABLED", "false"),
+    ("DO_NOT_TRACK", "1"),
+    ("TELEMETRY_DISABLED", "1"),
+];
 const PINNED_NO_PROXY: &str = "localhost,127.0.0.1,::1,[::1]";
 const DEFAULT_RUN_MAX_CONNS: usize = 256;
 const DEFAULT_RUN_TIMEOUT_SECS: u64 = 300;
@@ -106,18 +142,19 @@ pub struct RunConfig {
     pub no_db: bool,
     pub allow_unproxied_db: bool,
     pub allow_ech: bool,
+    pub allow_telemetry: bool,
     pub timeout_secs: u64,
     pub dry_run: bool,
     pub child_cmd: Vec<String>,
 }
 
 pub fn run_usage_line() -> &'static str {
-    "  nullplane run          [--preset vibe|strict|readonly] [--mode enforce|shadow] [--allow-host <domain>] [--audit-log <path>] [--no-egress] [--no-db] [--allow-unproxied-db] [--allow-ech] [--timeout-secs <1..=3600>] [--dry-run] -- <cmd> [args...]"
+    "  nullplane run          [--preset vibe|strict|readonly] [--mode enforce|shadow] [--allow-host <domain>] [--audit-log <path>] [--no-egress] [--no-db] [--allow-unproxied-db] [--allow-ech] [--allow-telemetry] [--timeout-secs <1..=3600>] [--dry-run] -- <cmd> [args...]"
 }
 
 fn print_run_help() {
     println!(
-        "nullplane v{} - One-Command Safe YOLO Mode Agent Shield\nUsage:\n{}\n\nOptions:\n  --preset vibe|strict|readonly  Security preset (default: vibe)\n  --mode enforce|shadow          Enforcement mode (default: enforce)\n  --allow-host <domain>          Additional allowed egress domain (repeatable)\n  --audit-log <path>             Audit JSONL path (default: ~/.nullplane/audit.jsonl)\n  --no-egress                    Disable local HTTPS/HTTP egress proxy\n  --no-db                        Disable automatic DB URL interception\n  --allow-unproxied-db           Warn instead of failing closed on TLS/multi-host/raw DB env vars\n  --allow-ech                    Allow TLS 1.3 ECH extensions through egress proxy (default: blocked)\n  --timeout-secs <1..=3600>      Egress tunnel idle timeout in seconds (default: 300)\n  --dry-run                      Print resolved shield plan without executing child\n  -h, --help                     Show this help message\n\nThreat Model:\n  nullplane run sets local proxy env vars (HTTPS_PROXY/HTTP_PROXY/NODE_USE_ENV_PROXY/npm/cargo) for standard clients.\n  Against hostile shells or raw sockets, pair with OS firewall, network namespace, or container egress lockdown.",
+        "nullplane v{} - One-Command Safe YOLO Mode Agent Shield\nUsage:\n{}\n\nOptions:\n  --preset vibe|strict|readonly  Security preset (default: vibe)\n  --mode enforce|shadow          Enforcement mode (default: enforce)\n  --allow-host <domain>          Additional allowed egress domain (repeatable)\n  --audit-log <path>             Audit JSONL path (default: ~/.nullplane/audit.jsonl)\n  --no-egress                    Disable local HTTPS/HTTP egress proxy\n  --no-db                        Disable automatic DB URL interception\n  --allow-unproxied-db           Warn instead of failing closed on TLS/multi-host/raw DB env vars\n  --allow-ech                    Allow TLS 1.3 ECH extensions through egress proxy (default: blocked)\n  --allow-telemetry              Disable automatic telemetry opt-out env vars & telemetry host denylist\n  --timeout-secs <1..=3600>      Egress tunnel idle timeout in seconds (default: 300)\n  --dry-run                      Print resolved shield plan without executing child\n  -h, --help                     Show this help message\n\nThreat Model:\n  nullplane run sets local proxy env vars (HTTPS_PROXY/HTTP_PROXY/NODE_USE_ENV_PROXY/npm/cargo) for standard clients.\n  Against hostile shells or raw sockets, pair with OS firewall, network namespace, or container egress lockdown.",
         env!("CARGO_PKG_VERSION"),
         run_usage_line()
     );
@@ -141,8 +178,8 @@ pub fn parse_run_args(args: &[String]) -> Result<Option<RunConfig>, String> {
     let (mut mode, mut mode_seen) = (EgressMode::Enforce, false);
     let mut allow_hosts: Vec<String> = Vec::new();
     let (mut audit_log, mut audit_log_explicit) = (None, false);
-    let (mut no_egress, mut no_db, mut allow_unproxied_db, mut allow_ech, mut dry_run) =
-        (false, false, false, false, false);
+    let (mut no_egress, mut no_db, mut allow_unproxied_db, mut allow_ech, mut allow_telemetry, mut dry_run) =
+        (false, false, false, false, false, false);
     let (mut timeout_secs, mut timeout_seen) = (DEFAULT_RUN_TIMEOUT_SECS, false);
     let mut child_cmd: Option<Vec<String>> = None;
 
@@ -192,6 +229,7 @@ pub fn parse_run_args(args: &[String]) -> Result<Option<RunConfig>, String> {
         else if a == "--no-db" { no_db = true; }
         else if a == "--allow-unproxied-db" { allow_unproxied_db = true; }
         else if a == "--allow-ech" { allow_ech = true; }
+        else if a == "--allow-telemetry" { allow_telemetry = true; }
         else if a == "--dry-run" { dry_run = true; }
         else { return Err(format!("unknown run flag '{a}' (use '-- <cmd> [args...]')")); }
         i += 1;
@@ -211,6 +249,7 @@ pub fn parse_run_args(args: &[String]) -> Result<Option<RunConfig>, String> {
         no_db,
         allow_unproxied_db,
         allow_ech,
+        allow_telemetry,
         timeout_secs,
         dry_run,
         child_cmd,
@@ -766,10 +805,19 @@ fn start_shield_egress_with_domains(
 ) -> Result<(u16, Arc<EgressRuntimeState>), String> {
     let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("bind egress: {e}"))?;
     let port = listener.local_addr().map_err(|e| format!("egress local_addr: {e}"))?.port();
+    let deny_domains = if cfg.allow_telemetry {
+        Vec::new()
+    } else {
+        DEFAULT_TELEMETRY_DENY_DOMAINS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect()
+    };
     let ecfg = EgressConfig {
         listen: "127.0.0.1:0".into(),
         mode: cfg.mode,
         allow_domains,
+        deny_domains,
         allow_ports: cfg.preset.allow_ports(),
         allow_ports_explicit: true,
         require_tls: true,
@@ -881,6 +929,16 @@ fn render_dry_run_plan_with_details(
             let _ = writeln!(s, "  NO_PROXY    : {PINNED_NO_PROXY} (pinned; NODE_USE_ENV_PROXY=1)");
         }
     }
+    if cfg.allow_telemetry {
+        let _ = writeln!(s, "  Telemetry   : allowed (--allow-telemetry; opt-out env & telemetry denylist disabled)");
+    } else {
+        let _ = writeln!(
+            s,
+            "  Telemetry   : blocked ({} opt-out env vars + {} denied telemetry hosts at TLS-SNI)",
+            TELEMETRY_OPTOUT_ENV_VARS.len(),
+            DEFAULT_TELEMETRY_DENY_DOMAINS.len()
+        );
+    }
     if cfg.no_db {
         let _ = writeln!(s, "  DB Shield   : disabled (--no-db)");
     } else if db_targets.is_empty() {
@@ -934,6 +992,11 @@ pub fn run_cli(args: &[String]) -> Result<i32, String> {
     let mut cmd = Command::new(&cfg.child_cmd[0]);
     if cfg.child_cmd.len() > 1 { cmd.args(&cfg.child_cmd[1..]); }
     cmd.env("NULLPLANE_SHIELD", "1").env("NULLPLANE_PRESET", cfg.preset.as_str());
+    if !cfg.allow_telemetry {
+        for &(k, v) in TELEMETRY_OPTOUT_ENV_VARS {
+            cmd.env(k, v);
+        }
+    }
     if let Some((port, _)) = &egress_h {
         let u = format!("http://127.0.0.1:{port}");
         for k in [
@@ -1011,6 +1074,7 @@ mod tests {
             no_db,
             allow_unproxied_db: false,
             allow_ech: false,
+            allow_telemetry: false,
             timeout_secs: DEFAULT_RUN_TIMEOUT_SECS,
             dry_run: false,
             child_cmd: vec!["true".into()],
@@ -1431,5 +1495,126 @@ mod tests {
             "/bin/sh".into(), "-c".into(), "kill -TERM $$".into(),
         ]).unwrap();
         assert_eq!(code, 143);
+    }
+
+    #[test]
+    fn test_live_telemetry_hardening_blocks_provider_trackers_and_injects_optout_env() {
+        let req = |port: u16, raw: &str| -> String {
+            let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            s.write_all(raw.as_bytes()).unwrap();
+            let mut out = String::new();
+            let _ = s.read_to_string(&mut out);
+            out
+        };
+
+        // 1. Vibe preset blocks hidden/separate provider telemetry hosts (including subdomains of
+        //    allowed parent domains `chatgpt.com` and `github.com`!) with 0 bytes upstream.
+        let (vibe_port, vibe_st) = start_shield_egress(&test_cfg(RunPreset::Vibe, false, true), None).unwrap();
+        for host in [
+            "s-cdn.anthropic.com",
+            "statsigapi.net",
+            "api.statsig.com",
+            "sentry.io",
+            "sift.com",
+            "api.segment.io",
+            "play.googleapis.com",
+            "firebaselogging-pa.googleapis.com",
+            "ab.chatgpt.com",
+            "oai-analytics.openai.com",
+            "collector.github.com",
+            "daily-cloudcode-pa.googleapis.com",
+        ] {
+            let resp = req(
+                vibe_port,
+                &format!("CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n\r\n"),
+            );
+            assert!(
+                resp.starts_with("HTTP/1.1 403"),
+                "vibe preset MUST block telemetry host {host}, got: {resp:?}"
+            );
+        }
+        assert!(vibe_st.stats_snapshot().connect_blocked >= 12);
+
+        // 2. Strict & Readonly presets ALSO block chatgpt.com (OpenAI Codex #71902 analytics host)
+        //    while allowing exact API-key inference hosts (`api.openai.com`, `api.anthropic.com`, `generativelanguage.googleapis.com`).
+        for preset in [RunPreset::Strict, RunPreset::Readonly] {
+            let (port, _) = start_shield_egress(&test_cfg(preset, false, true), None).unwrap();
+            for host in ["chatgpt.com", "ab.chatgpt.com", "s-cdn.anthropic.com", "play.googleapis.com"] {
+                let resp = req(
+                    port,
+                    &format!("CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n\r\n"),
+                );
+                assert!(
+                    resp.starts_with("HTTP/1.1 403"),
+                    "{} preset MUST block {host}, got: {resp:?}",
+                    preset.as_str()
+                );
+            }
+        }
+
+        // 3. Even if user explicitly allows parent domains `anthropic.com` / `googleapis.com`,
+        //    telemetry hosts stay blocked by default unless `--allow-telemetry` is passed!
+        let mut parent_cfg = test_cfg(RunPreset::Strict, false, true);
+        parent_cfg.allow_hosts = vec!["anthropic.com".into(), "googleapis.com".into()];
+        let (parent_port, _) = start_shield_egress(&parent_cfg, None).unwrap();
+        for host in ["s-cdn.anthropic.com", "play.googleapis.com"] {
+            let resp = req(
+                parent_port,
+                &format!("CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n\r\n"),
+            );
+            assert!(
+                resp.starts_with("HTTP/1.1 403"),
+                "parent allowlist MUST NOT bypass telemetry denylist for {host}, got: {resp:?}"
+            );
+        }
+
+        // 4. Dry-run plan reports telemetry protection status accurately.
+        let dry_default = render_dry_run_plan(&test_cfg(RunPreset::Vibe, false, true), &[]);
+        assert!(dry_default.contains("Telemetry   : blocked (8 opt-out env vars + 15 denied telemetry hosts"));
+        let allow_tel_cfg = parse_run_args(&[
+            "--allow-telemetry".into(), "--no-db".into(), "--".into(), "true".into(),
+        ]).unwrap().unwrap();
+        assert!(allow_tel_cfg.allow_telemetry);
+        let dry_allowed = render_dry_run_plan(&allow_tel_cfg, &[]);
+        assert!(dry_allowed.contains("Telemetry   : allowed (--allow-telemetry"));
+
+        // 5. Child process receives all 8 telemetry opt-out env vars by default, and respects --allow-telemetry.
+        #[cfg(unix)]
+        {
+            let check_default = run_cli(&[
+                "--no-egress".into(),
+                "--no-db".into(),
+                "--".into(),
+                "/bin/sh".into(),
+                "-c".into(),
+                "test \"$CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC\" = 1 && \
+                 test \"$DISABLE_TELEMETRY\" = 1 && \
+                 test \"$DISABLE_ERROR_REPORTING\" = 1 && \
+                 test \"$DISABLE_BUG_COMMAND\" = 1 && \
+                 test \"$OTEL_SDK_DISABLED\" = true && \
+                 test \"$GEMINI_TELEMETRY_ENABLED\" = false && \
+                 test \"$DO_NOT_TRACK\" = 1 && \
+                 test \"$TELEMETRY_DISABLED\" = 1".into(),
+            ])
+            .unwrap();
+            assert_eq!(check_default, 0);
+
+            if std::env::var_os("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC").is_none()
+                && std::env::var_os("GEMINI_TELEMETRY_ENABLED").is_none()
+            {
+                let check_opt_out = run_cli(&[
+                    "--no-egress".into(),
+                    "--no-db".into(),
+                    "--allow-telemetry".into(),
+                    "--".into(),
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    "test -z \"$CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC\" && test -z \"$GEMINI_TELEMETRY_ENABLED\"".into(),
+                ])
+                .unwrap();
+                assert_eq!(check_opt_out, 0);
+            }
+        }
     }
 }
