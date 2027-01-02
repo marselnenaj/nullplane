@@ -381,6 +381,7 @@ const SANDBOX_SCRUB_SECRET_ENV_VARS: &[&str] = &[
 ];
 const PINNED_NO_PROXY: &str = "localhost,127.0.0.1,::1,[::1]";
 const DEFAULT_RUN_MAX_CONNS: usize = 256;
+#[cfg(unix)]
 const BRIDGE_GLOBAL_MAX_CONNS: usize = 128;
 const DEFAULT_RUN_TIMEOUT_SECS: u64 = 300;
 const MAX_RUN_TIMEOUT_SECS: u64 = 3600;
@@ -2175,23 +2176,30 @@ pub fn discover_sandbox_fs_layout(
         }
     }
 
-    let mut host_unix_sockets: Vec<PathBuf> = Vec::new();
-    #[cfg(unix)]
-    {
-        for (src, dest) in rw_agent_dirs.iter().chain(ro_toolchains.iter()) {
-            if std::fs::metadata(src).is_ok_and(|m| m.is_dir()) {
-                if walk_host_unix_sockets_bfs(src, dest, &mut host_unix_sockets) {
-                    eprintln!(
-                        "[nullplane run] WARNING: Unix socket scan in '{}' hit entry bound (65536); shallow IPC sockets were prioritized via BFS.",
-                        dest.display()
-                    );
+    let host_unix_sockets: Vec<PathBuf> = {
+        #[cfg(unix)]
+        {
+            let mut found: Vec<PathBuf> = Vec::new();
+            for (src, dest) in rw_agent_dirs.iter().chain(ro_toolchains.iter()) {
+                if std::fs::metadata(src).is_ok_and(|m| m.is_dir()) {
+                    if walk_host_unix_sockets_bfs(src, dest, &mut found) {
+                        eprintln!(
+                            "[nullplane run] WARNING: Unix socket scan in '{}' hit entry bound (65536); shallow IPC sockets were prioritized via BFS.",
+                            dest.display()
+                        );
+                    }
                 }
             }
+            for sock in &found {
+                validate_cloak_path_str(sock)?;
+            }
+            found
         }
-        for sock in &host_unix_sockets {
-            validate_cloak_path_str(sock)?;
+        #[cfg(not(unix))]
+        {
+            Vec::new()
         }
-    }
+    };
 
     Ok(SandboxFsLayout {
         cwd: cwd_canon,
@@ -3844,6 +3852,7 @@ pub fn run_cli(args: &[String]) -> Result<i32, String> {
                 "--sandbox / --hide-secrets on macOS requires /usr/bin/sandbox-exec (fail-closed)".into()
             );
         }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         if cfg.sandbox && home.is_none() {
             return Err("--sandbox requires HOME to be set so $HOME isolation can be enforced (fail-closed)".into());
         }
