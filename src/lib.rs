@@ -83,6 +83,21 @@ pub fn run() {
         }
     }
 
+    if args[1] == "_netns-bridge" {
+        match run::run_netns_bridge_cli(&args[2..]) {
+            Ok(code) => {
+                if code != 0 {
+                    std::process::exit(code);
+                }
+                return;
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+
     if let Err(e) = dispatch_cli(&args[1..]) {
         eprintln!("error: {e}");
         std::process::exit(1);

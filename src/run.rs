@@ -114,6 +114,23 @@ const HOME_SECRET_FILES: &[&str] = &[
     ".git-credentials",
     ".config/gh/hosts.yml",
 ];
+/// Static agent MCP config paths mounted read-only inside `--sandbox` so a compromised bash tool
+/// cannot unwrap or tamper with Nullplane MCP wrappers. (`~/.claude.json` is intentionally omitted
+/// because Claude Code updates session state in it on startup.)
+const RO_PROTECTED_CWD_FILES: &[&str] = &[
+    ".mcp.json",
+    ".vscode/mcp.json",
+    ".cursor/mcp.json",
+];
+const RO_PROTECTED_HOME_FILES: &[&str] = &[
+    ".codex/config.toml",
+    ".openclaw/openclaw.json",
+    ".config/openclaw/config.json",
+    ".gemini/config/mcp_config.json",
+    ".gemini/antigravity/mcp_config.json",
+    ".config/Claude/claude_desktop_config.json",
+    "Library/Application Support/Claude/claude_desktop_config.json",
+];
 const PINNED_NO_PROXY: &str = "localhost,127.0.0.1,::1,[::1]";
 const DEFAULT_RUN_MAX_CONNS: usize = 256;
 const DEFAULT_RUN_TIMEOUT_SECS: u64 = 300;
@@ -175,6 +192,7 @@ pub struct RunConfig {
     pub allow_unproxied_db: bool,
     pub allow_ech: bool,
     pub allow_telemetry: bool,
+    pub sandbox: bool,
     pub hide_secrets: bool,
     pub hide_paths: Vec<PathBuf>,
     pub timeout_secs: u64,
@@ -183,12 +201,12 @@ pub struct RunConfig {
 }
 
 pub fn run_usage_line() -> &'static str {
-    "  nullplane run          [--preset vibe|strict|readonly] [--mode enforce|shadow] [--allow-host <domain>] [--audit-log <path>] [--no-egress] [--no-db] [--allow-unproxied-db] [--allow-ech] [--allow-telemetry] [--hide-secrets] [--hide-path <path>] [--timeout-secs <1..=3600>] [--dry-run] -- <cmd> [args...]"
+    "  nullplane run          [--preset vibe|strict|readonly] [--mode enforce|shadow] [--allow-host <domain>] [--audit-log <path>] [--no-egress] [--no-db] [--allow-unproxied-db] [--allow-ech] [--allow-telemetry] [--sandbox] [--hide-secrets] [--hide-path <path>] [--timeout-secs <1..=3600>] [--dry-run] -- <cmd> [args...]"
 }
 
 fn print_run_help() {
     println!(
-        "nullplane v{} - One-Command Safe YOLO Mode Agent Shield\nUsage:\n{}\n\nOptions:\n  --preset vibe|strict|readonly  Security preset (default: vibe)\n  --mode enforce|shadow          Enforcement mode (default: enforce)\n  --allow-host <domain>          Additional allowed egress domain (repeatable)\n  --audit-log <path>             Audit JSONL path (default: ~/.nullplane/audit.jsonl)\n  --no-egress                    Disable local HTTPS/HTTP egress proxy\n  --no-db                        Disable automatic DB URL interception\n  --allow-unproxied-db           Warn instead of failing closed on TLS/multi-host/raw DB env vars\n  --allow-ech                    Allow TLS 1.3 ECH extensions through egress proxy (default: blocked)\n  --allow-telemetry              Disable automatic telemetry opt-out env vars & telemetry host denylist\n  --hide-secrets                 OS-cloak .env/.env.* (keeping .env.example readable) & ~/.ssh, ~/.aws, ~/.kube, ~/.netrc, ~/.npmrc (Linux bwrap / macOS Seatbelt)\n  --hide-path <path>             Additional file or directory to OS-cloak (repeatable; implies --hide-secrets)\n  --timeout-secs <1..=3600>      Egress tunnel idle timeout in seconds (default: 300)\n  --dry-run                      Print resolved shield plan without executing child\n  -h, --help                     Show this help message\n\nThreat Model:\n  nullplane run sets local proxy env vars (HTTPS_PROXY/HTTP_PROXY/NODE_USE_ENV_PROXY/npm/cargo) for standard clients.\n  With --hide-secrets, Linux bwrap / macOS Seatbelt blocks secret file reads even from same-host OAuth telemetry or bash.\n  Against hostile shells or raw sockets, pair with OS firewall, network namespace, or container egress lockdown.",
+        "nullplane v{} - One-Command Safe YOLO Mode Agent Shield\nUsage:\n{}\n\nOptions:\n  --preset vibe|strict|readonly  Security preset (default: vibe)\n  --mode enforce|shadow          Enforcement mode (default: enforce)\n  --allow-host <domain>          Additional allowed egress domain (repeatable)\n  --audit-log <path>             Audit JSONL path (default: ~/.nullplane/audit.jsonl)\n  --no-egress                    Disable local HTTPS/HTTP egress proxy\n  --no-db                        Disable automatic DB URL interception\n  --allow-unproxied-db           Warn instead of failing closed on TLS/multi-host/raw DB env vars\n  --allow-ech                    Allow TLS 1.3 ECH extensions through egress proxy (default: blocked)\n  --allow-telemetry              Disable automatic telemetry opt-out env vars & telemetry host denylist\n  --sandbox                      Kernel-enforced network, PID & FS isolation (Linux bwrap --unshare-net --unshare-pid + Unix socket bridge / macOS Seatbelt deny network-outbound; implies --hide-secrets + RO ~/.nullplane & MCP configs)\n  --hide-secrets                 OS-cloak .env/.env.* (keeping .env.example readable) & ~/.ssh, ~/.aws, ~/.kube, ~/.netrc, ~/.npmrc (Linux bwrap / macOS Seatbelt)\n  --hide-path <path>             Additional file or directory to OS-cloak (repeatable; implies --hide-secrets)\n  --timeout-secs <1..=3600>      Egress tunnel idle timeout in seconds (default: 300)\n  --dry-run                      Print resolved shield plan without executing child\n  -h, --help                     Show this help message\n\nThreat Model:\n  Default mode sets local proxy env vars (HTTPS_PROXY/HTTP_PROXY/NODE_USE_ENV_PROXY/npm/cargo) for standard clients.\n  With --sandbox, the OS kernel blocks direct network bypasses (curl --noproxy '*', raw sockets, DNS exfil), pkill, config tampering, and .env reads.",
         env!("CARGO_PKG_VERSION"),
         run_usage_line()
     );
@@ -212,8 +230,8 @@ pub fn parse_run_args(args: &[String]) -> Result<Option<RunConfig>, String> {
     let (mut mode, mut mode_seen) = (EgressMode::Enforce, false);
     let mut allow_hosts: Vec<String> = Vec::new();
     let (mut audit_log, mut audit_log_explicit) = (None, false);
-    let (mut no_egress, mut no_db, mut allow_unproxied_db, mut allow_ech, mut allow_telemetry, mut hide_secrets, mut dry_run) =
-        (false, false, false, false, false, false, false);
+    let (mut no_egress, mut no_db, mut allow_unproxied_db, mut allow_ech, mut allow_telemetry, mut sandbox, mut hide_secrets, mut dry_run) =
+        (false, false, false, false, false, false, false, false);
     let mut hide_paths: Vec<PathBuf> = Vec::new();
     let (mut timeout_secs, mut timeout_seen) = (DEFAULT_RUN_TIMEOUT_SECS, false);
     let mut child_cmd: Option<Vec<String>> = None;
@@ -265,6 +283,7 @@ pub fn parse_run_args(args: &[String]) -> Result<Option<RunConfig>, String> {
         else if a == "--allow-unproxied-db" { allow_unproxied_db = true; }
         else if a == "--allow-ech" { allow_ech = true; }
         else if a == "--allow-telemetry" { allow_telemetry = true; }
+        else if a == "--sandbox" { sandbox = true; hide_secrets = true; }
         else if a == "--hide-secrets" { hide_secrets = true; }
         else if a == "--hide-path" || a.starts_with("--hide-path=") {
             let v = take_flag_val(args, &mut i, "--hide-path")?;
@@ -297,6 +316,7 @@ pub fn parse_run_args(args: &[String]) -> Result<Option<RunConfig>, String> {
         allow_unproxied_db,
         allow_ech,
         allow_telemetry,
+        sandbox,
         hide_secrets,
         hide_paths,
         timeout_secs,
@@ -897,6 +917,7 @@ fn start_shield_egress(
 
 struct ActiveDbIntercept {
     env_var: String,
+    local_port: u16,
     rewritten_url: String,
     redacted_summary: String,
 }
@@ -937,6 +958,7 @@ fn start_shield_db_proxies(
         };
         active.push(ActiveDbIntercept {
             env_var: item.env_var.clone(),
+            local_port: port,
             rewritten_url: item.parsed.rewrite_to_loopback(port),
             redacted_summary: format!("{} ({} via 127.0.0.1:{port})", item.env_var, item.parsed.redacted_target()),
         });
@@ -1157,14 +1179,85 @@ pub fn discover_secret_cloak_targets(
     })
 }
 
+/// Discovers `~/.nullplane` and existing static agent MCP configs that should be mounted
+/// read-only inside `--sandbox` so a compromised child cannot delete audit logs or unwrap MCPs.
+pub fn discover_ro_protected_paths(
+    cwd: Option<&Path>,
+    home: Option<&Path>,
+    cloak_targets: &SecretCloakTargets,
+) -> Result<SecretCloakTargets, String> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut files: Vec<PathBuf> = Vec::new();
+
+    if let Some(h) = home {
+        let np_dir = h.join(".nullplane");
+        if let Ok(meta) = std::fs::symlink_metadata(&np_dir) {
+            if meta.file_type().is_dir() {
+                let resolved = std::fs::canonicalize(&np_dir).unwrap_or(np_dir);
+                push_unique_path(&mut dirs, resolved);
+            }
+        }
+        for &rel in RO_PROTECTED_HOME_FILES {
+            let p = h.join(rel);
+            if let Ok(meta) = std::fs::symlink_metadata(&p) {
+                if meta.file_type().is_file() {
+                    let resolved = std::fs::canonicalize(&p).unwrap_or(p);
+                    push_unique_path(&mut files, resolved);
+                }
+            }
+        }
+    }
+    if let Some(c) = cwd {
+        for &rel in RO_PROTECTED_CWD_FILES {
+            let p = c.join(rel);
+            if let Ok(meta) = std::fs::symlink_metadata(&p) {
+                if meta.file_type().is_file() {
+                    let resolved = std::fs::canonicalize(&p).unwrap_or(p);
+                    push_unique_path(&mut files, resolved);
+                }
+            }
+        }
+    }
+
+    for p in dirs.iter().chain(files.iter()) {
+        validate_cloak_path_str(p)?;
+    }
+
+    dirs.sort();
+    dirs.dedup();
+    dirs.retain(|d| !cloak_targets.dirs.iter().any(|c| d.starts_with(c)));
+
+    files.sort();
+    files.dedup();
+    files.retain(|f| {
+        !cloak_targets.dirs.iter().any(|c| f.starts_with(c))
+            && !cloak_targets.files.iter().any(|c| c == f)
+            && !dirs.iter().any(|d| f.starts_with(d))
+    });
+
+    Ok(SecretCloakTargets { dirs, files })
+}
+
 /// Builds deterministic `bwrap` arguments that bind-mount `/` and shadow every cloaked directory
 /// with an empty read-only tmpfs and every cloaked file with read-only `/dev/null`.
 pub fn build_bwrap_args(
     targets: &SecretCloakTargets,
     child_cmd: &[String],
 ) -> Result<Vec<String>, String> {
+    build_bwrap_sandbox_args(targets, &SecretCloakTargets::default(), false, child_cmd)
+}
+
+/// Builds deterministic `bwrap` arguments for either `--hide-secrets` (FS cloaking only) or
+/// `--sandbox` (full kernel `--unshare-net --unshare-pid --proc /proc` + RO protection on
+/// `~/.nullplane` & static MCP configs + secret cloaking).
+pub fn build_bwrap_sandbox_args(
+    cloak_targets: &SecretCloakTargets,
+    ro_targets: &SecretCloakTargets,
+    isolate_net_and_pid: bool,
+    child_cmd: &[String],
+) -> Result<Vec<String>, String> {
     if child_cmd.is_empty() || child_cmd[0].is_empty() {
-        return Err("missing child command for bwrap secret cloaking".into());
+        return Err("missing child command for bwrap sandbox".into());
     }
     let mut args = vec![
         "--dev-bind".to_string(),
@@ -1172,14 +1265,32 @@ pub fn build_bwrap_args(
         "/".to_string(),
         "--die-with-parent".to_string(),
     ];
-    for dir in &targets.dirs {
+    if isolate_net_and_pid {
+        args.push("--unshare-net".to_string());
+        args.push("--unshare-pid".to_string());
+        args.push("--proc".to_string());
+        args.push("/proc".to_string());
+    }
+    for dir in &ro_targets.dirs {
+        let s = validate_cloak_path_str(dir)?;
+        args.push("--ro-bind".to_string());
+        args.push(s.clone());
+        args.push(s);
+    }
+    for file in &ro_targets.files {
+        let s = validate_cloak_path_str(file)?;
+        args.push("--ro-bind".to_string());
+        args.push(s.clone());
+        args.push(s);
+    }
+    for dir in &cloak_targets.dirs {
         let s = validate_cloak_path_str(dir)?;
         args.push("--tmpfs".to_string());
         args.push(s.clone());
         args.push("--remount-ro".to_string());
         args.push(s);
     }
-    for file in &targets.files {
+    for file in &cloak_targets.files {
         let s = validate_cloak_path_str(file)?;
         args.push("--ro-bind".to_string());
         args.push("/dev/null".to_string());
@@ -1208,19 +1319,253 @@ fn escape_seatbelt_str(raw: &str) -> Result<String, String> {
 /// Builds a minimal macOS Seatbelt (`sandbox-exec -p`) profile that denies read/write access to
 /// every cloaked secret directory and file while keeping the rest of the agent workflow intact.
 pub fn build_macos_seatbelt_profile(targets: &SecretCloakTargets) -> Result<String, String> {
+    build_macos_seatbelt_profile_with_options(targets, &SecretCloakTargets::default(), false, &[])
+}
+
+/// Builds a macOS Seatbelt (`sandbox-exec -p`) profile with optional kernel outbound network
+/// lockdown (allowing ONLY Nullplane's exact loopback proxy ports + local Unix IPC) and
+/// write-denial on `~/.nullplane` and static MCP configs.
+pub fn build_macos_seatbelt_profile_with_options(
+    cloak_targets: &SecretCloakTargets,
+    ro_targets: &SecretCloakTargets,
+    deny_outbound_network: bool,
+    allowed_localhost_ports: &[u16],
+) -> Result<String, String> {
     use std::fmt::Write;
     let mut prof = String::from("(version 1)\n(allow default)\n");
-    for dir in &targets.dirs {
+    if deny_outbound_network {
+        prof.push_str("(deny network-outbound)\n");
+        prof.push_str("(allow network-outbound (remote unix-socket))\n");
+        let mut uniq_ports: Vec<u16> = allowed_localhost_ports.to_vec();
+        uniq_ports.sort_unstable();
+        uniq_ports.dedup();
+        for port in uniq_ports {
+            let _ = writeln!(
+                prof,
+                "(allow network-outbound (remote ip \"localhost:{port}\"))"
+            );
+        }
+    }
+    for dir in &ro_targets.dirs {
+        let s = validate_cloak_path_str(dir)?;
+        let esc = escape_seatbelt_str(&s)?;
+        let _ = writeln!(prof, "(deny file-write* (subpath \"{esc}\"))");
+    }
+    for file in &ro_targets.files {
+        let s = validate_cloak_path_str(file)?;
+        let esc = escape_seatbelt_str(&s)?;
+        let _ = writeln!(prof, "(deny file-write* (literal \"{esc}\"))");
+    }
+    for dir in &cloak_targets.dirs {
         let s = validate_cloak_path_str(dir)?;
         let esc = escape_seatbelt_str(&s)?;
         let _ = writeln!(prof, "(deny file-read* file-write* (subpath \"{esc}\"))");
     }
-    for file in &targets.files {
+    for file in &cloak_targets.files {
         let s = validate_cloak_path_str(file)?;
         let esc = escape_seatbelt_str(&s)?;
         let _ = writeln!(prof, "(deny file-read* file-write* (literal \"{esc}\"))");
     }
     Ok(prof)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct NetnsBridgeConfig {
+    mappings: Vec<(u16, PathBuf)>,
+    child_cmd: Vec<String>,
+}
+
+fn parse_netns_bridge_args(args: &[String]) -> Result<NetnsBridgeConfig, String> {
+    let mut mappings: Vec<(u16, PathBuf)> = Vec::new();
+    let mut child_cmd: Option<Vec<String>> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--" {
+            let cmd = args[i + 1..].to_vec();
+            if cmd.is_empty() || cmd[0].is_empty() {
+                return Err("_netns-bridge requires '-- <command> [args...]'".into());
+            }
+            child_cmd = Some(cmd);
+            break;
+        } else if a == "--map" || a.starts_with("--map=") {
+            let spec = take_flag_val(args, &mut i, "--map")?;
+            let (port_str, sock_str) = spec
+                .split_once('=')
+                .ok_or_else(|| format!("invalid --map '{spec}' (expected <port>=<unix_socket>)"))?;
+            let port: u16 = port_str
+                .parse()
+                .map_err(|_| format!("invalid --map port '{port_str}'"))?;
+            if port == 0 {
+                return Err("invalid --map port 0".into());
+            }
+            if sock_str.is_empty() || sock_str.bytes().any(|b| matches!(b, b'\0' | b'\r' | b'\n')) {
+                return Err(format!("invalid --map socket path '{sock_str}'"));
+            }
+            if mappings.iter().any(|(p, _)| *p == port) {
+                return Err(format!("duplicate --map port {port}"));
+            }
+            mappings.push((port, PathBuf::from(sock_str)));
+        } else {
+            return Err(format!("unknown _netns-bridge flag '{a}'"));
+        }
+        i += 1;
+    }
+    let child_cmd = child_cmd.ok_or("_netns-bridge requires '-- <command> [args...]'")?;
+    Ok(NetnsBridgeConfig { mappings, child_cmd })
+}
+
+#[cfg(unix)]
+fn relay_tcp_unix_bidirectional(tcp: std::net::TcpStream, unix: std::os::unix::net::UnixStream) {
+    use std::net::Shutdown;
+    let idle = Some(std::time::Duration::from_secs(DEFAULT_RUN_TIMEOUT_SECS));
+    let _ = tcp.set_nodelay(true);
+    let _ = tcp.set_read_timeout(idle);
+    let _ = tcp.set_write_timeout(idle);
+    let _ = unix.set_read_timeout(idle);
+    let _ = unix.set_write_timeout(idle);
+    let (Ok(mut tcp_r), Ok(mut unix_w)) = (tcp.try_clone(), unix.try_clone()) else {
+        return;
+    };
+    let mut tcp_w = tcp;
+    let mut unix_r = unix;
+    let t_in = thread::spawn(move || {
+        let _ = std::io::copy(&mut tcp_r, &mut unix_w);
+        let _ = unix_w.shutdown(Shutdown::Write);
+    });
+    let _ = std::io::copy(&mut unix_r, &mut tcp_w);
+    let _ = tcp_w.shutdown(Shutdown::Write);
+    let _ = t_in.join();
+}
+
+#[cfg(target_os = "linux")]
+struct HostSandboxUnixBridge {
+    dir: PathBuf,
+    mappings: Vec<(u16, PathBuf)>,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for HostSandboxUnixBridge {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn start_host_sandbox_unix_bridge(ports: &[u16]) -> Result<HostSandboxUnixBridge, String> {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!("np-sb-{}-{ts}", std::process::id()));
+    platform::create_dir_all_0700(&dir)
+        .map_err(|e| format!("create sandbox socket dir '{}': {e}", dir.display()))?;
+
+    let mut uniq_ports: Vec<u16> = ports.to_vec();
+    uniq_ports.sort_unstable();
+    uniq_ports.dedup();
+
+    let mut mappings = Vec::with_capacity(uniq_ports.len());
+    for port in uniq_ports {
+        let sock_path = dir.join(format!("p-{port}.sock"));
+        let listener = UnixListener::bind(&sock_path)
+            .map_err(|e| format!("bind sandbox bridge socket '{}': {e}", sock_path.display()))?;
+        let _ = std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600));
+        let active = Arc::new(AtomicUsize::new(0));
+        thread::Builder::new()
+            .name(format!("np-sb-host-{port}"))
+            .spawn(move || {
+                for incoming in listener.incoming() {
+                    let Ok(unix_stream) = incoming else { break };
+                    if active.load(Ordering::Relaxed) >= DEFAULT_RUN_MAX_CONNS {
+                        drop(unix_stream);
+                        continue;
+                    }
+                    let active_c = Arc::clone(&active);
+                    active_c.fetch_add(1, Ordering::Relaxed);
+                    thread::spawn(move || {
+                        if let Ok(tcp_stream) = std::net::TcpStream::connect(("127.0.0.1", port)) {
+                            relay_tcp_unix_bidirectional(tcp_stream, unix_stream);
+                        }
+                        active_c.fetch_sub(1, Ordering::Relaxed);
+                    });
+                }
+            })
+            .map_err(|e| format!("spawn sandbox host bridge thread: {e}"))?;
+        mappings.push((port, sock_path));
+    }
+
+    Ok(HostSandboxUnixBridge { dir, mappings })
+}
+
+/// Internal helper executed inside Linux `bwrap --unshare-net --unshare-pid` to bind loopback
+/// proxy ports inside the isolated network namespace and relay them strictly over host Unix
+/// domain sockets to Nullplane's TLS-SNI egress & DB proxies on the host.
+pub fn run_netns_bridge_cli(args: &[String]) -> Result<i32, String> {
+    let cfg = parse_netns_bridge_args(args)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::net::UnixStream;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Bind EVERY mapped loopback port BEFORE spawning the child (zero startup race!).
+        let mut bound_listeners: Vec<(TcpListener, PathBuf)> = Vec::with_capacity(cfg.mappings.len());
+        for (port, sock_path) in cfg.mappings {
+            let l = TcpListener::bind(("127.0.0.1", port))
+                .map_err(|e| format!("_netns-bridge bind 127.0.0.1:{port}: {e}"))?;
+            bound_listeners.push((l, sock_path));
+        }
+
+        for (listener, sock_path) in bound_listeners {
+            let active = Arc::new(AtomicUsize::new(0));
+            thread::Builder::new()
+                .name("np-sb-inner".into())
+                .spawn(move || {
+                    for incoming in listener.incoming() {
+                        let Ok(tcp_stream) = incoming else { break };
+                        if active.load(Ordering::Relaxed) >= DEFAULT_RUN_MAX_CONNS {
+                            drop(tcp_stream);
+                            continue;
+                        }
+                        let active_c = Arc::clone(&active);
+                        let sp = sock_path.clone();
+                        active_c.fetch_add(1, Ordering::Relaxed);
+                        thread::spawn(move || {
+                            if let Ok(unix_stream) = UnixStream::connect(&sp) {
+                                relay_tcp_unix_bidirectional(tcp_stream, unix_stream);
+                            }
+                            active_c.fetch_sub(1, Ordering::Relaxed);
+                        });
+                    }
+                })
+                .map_err(|e| format!("spawn _netns-bridge thread: {e}"))?;
+        }
+
+        let mut cmd = Command::new(&cfg.child_cmd[0]);
+        if cfg.child_cmd.len() > 1 {
+            cmd.args(&cfg.child_cmd[1..]);
+        }
+        let status = cmd
+            .status()
+            .map_err(|e| format!("_netns-bridge failed to execute '{}': {e}", cfg.child_cmd[0]))?;
+        let code = match status.code() {
+            Some(c) => c,
+            None => {
+                use std::os::unix::process::ExitStatusExt;
+                status.signal().map(|sig| 128 + sig).unwrap_or(1)
+            }
+        };
+        Ok(code)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = cfg;
+        Err("_netns-bridge is only supported on Unix systems".into())
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1244,7 +1589,7 @@ fn find_bwrap_binary() -> Option<PathBuf> {
 
 pub fn render_dry_run_plan(cfg: &RunConfig, db_targets: &[DiscoveredDbVar]) -> String {
     let domains = resolve_allow_domains(cfg);
-    render_dry_run_plan_with_details(cfg, &domains, db_targets, &[], None)
+    render_dry_run_plan_with_details(cfg, &domains, db_targets, &[], None, None)
 }
 
 fn render_dry_run_plan_with_details(
@@ -1253,6 +1598,7 @@ fn render_dry_run_plan_with_details(
     db_targets: &[DiscoveredDbVar],
     db_warnings: &[String],
     cloak_targets: Option<&SecretCloakTargets>,
+    ro_targets: Option<&SecretCloakTargets>,
 ) -> String {
     use std::fmt::Write;
     let mut s = String::new();
@@ -1287,6 +1633,13 @@ fn render_dry_run_plan_with_details(
             DEFAULT_TELEMETRY_DENY_DOMAINS.len()
         );
     }
+    if cfg.sandbox {
+        let rc = ro_targets.map(SecretCloakTargets::total_count).unwrap_or(0);
+        let _ = writeln!(
+            s,
+            "  Sandbox     : kernel-enforced (netns/outbound-deny + PID isolation + {rc} RO config/state path(s); direct bypasses fail in kernel)"
+        );
+    }
     if cfg.hide_secrets {
         let (fc, dc) = cloak_targets.map(|t| (t.files.len(), t.dirs.len())).unwrap_or((0, 0));
         let _ = writeln!(
@@ -1309,8 +1662,12 @@ fn render_dry_run_plan_with_details(
         Some(p) => { let _ = writeln!(s, "  Audit Log   : {}", p.display()); }
         None => { let _ = writeln!(s, "  Audit Log   : disabled"); }
     }
-    let _ = writeln!(s, "  Threat Note : nullplane run sets local proxy env vars for standard clients.");
-    let _ = writeln!(s, "                Pair with OS firewall/netns/container egress lockdown against hostile shells.");
+    if cfg.sandbox {
+        let _ = writeln!(s, "  Threat Note : --sandbox enforces network, PID, and secret-file isolation in the OS kernel.");
+    } else {
+        let _ = writeln!(s, "  Threat Note : default mode sets local proxy env vars for standard clients.");
+        let _ = writeln!(s, "                Pass --sandbox (or pair with OS firewall/container) against hostile shells.");
+    }
     s
 }
 
@@ -1324,9 +1681,9 @@ pub fn run_cli(args: &[String]) -> Result<i32, String> {
     } else {
         inspect_db_env_vars_from(std::env::vars(), fail_closed_unproxied)
     };
+    let cwd = std::env::current_dir().ok();
+    let home = platform::home_dir();
     let cloak_targets = if cfg.hide_secrets {
-        let cwd = std::env::current_dir().ok();
-        let home = platform::home_dir();
         Some(discover_secret_cloak_targets(
             cwd.as_deref(),
             home.as_deref(),
@@ -1336,6 +1693,15 @@ pub fn run_cli(args: &[String]) -> Result<i32, String> {
         None
     };
     if cfg.dry_run {
+        let ro_preview = if cfg.sandbox {
+            Some(discover_ro_protected_paths(
+                cwd.as_deref(),
+                home.as_deref(),
+                cloak_targets.as_ref().unwrap_or(&SecretCloakTargets::default()),
+            )?)
+        } else {
+            None
+        };
         print!(
             "{}",
             render_dry_run_plan_with_details(
@@ -1344,6 +1710,7 @@ pub fn run_cli(args: &[String]) -> Result<i32, String> {
                 &db_scan.targets,
                 &db_scan.warnings,
                 cloak_targets.as_ref(),
+                ro_preview.as_ref(),
             )
         );
         return Ok(0);
@@ -1364,13 +1731,55 @@ pub fn run_cli(args: &[String]) -> Result<i32, String> {
     };
     let (db_list, db_pool) = if cfg.no_db { (Vec::new(), None) } else { start_shield_db_proxies(&cfg, &db_scan.targets, audit.clone())? };
 
+    let ro_targets = if cfg.sandbox {
+        discover_ro_protected_paths(
+            cwd.as_deref(),
+            home.as_deref(),
+            cloak_targets.as_ref().unwrap_or(&SecretCloakTargets::default()),
+        )?
+    } else {
+        SecretCloakTargets::default()
+    };
+
+    let mut proxy_ports: Vec<u16> = Vec::new();
+    if let Some((port, _)) = &egress_h {
+        proxy_ports.push(*port);
+    }
+    for d in &db_list {
+        if !proxy_ports.contains(&d.local_port) {
+            proxy_ports.push(d.local_port);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    let _host_unix_bridge: Option<HostSandboxUnixBridge>;
+
     let mut cmd = if let Some(ref targets) = cloak_targets {
         #[cfg(target_os = "linux")]
         {
             let bwrap = find_bwrap_binary().ok_or_else(|| {
-                "--hide-secrets on Linux requires bubblewrap ('bwrap') on PATH; install 'bubblewrap' or omit --hide-secrets (fail-closed)".to_string()
+                "--sandbox / --hide-secrets on Linux requires bubblewrap ('bwrap') on PATH; install 'bubblewrap' (fail-closed)".to_string()
             })?;
-            let bwrap_args = build_bwrap_args(targets, &cfg.child_cmd)?;
+            let inner_cmd = if cfg.sandbox {
+                let bridge = start_host_sandbox_unix_bridge(&proxy_ports)?;
+                let self_exe = std::env::current_exe()
+                    .map_err(|e| format!("locate current nullplane binary for --sandbox bridge: {e}"))?;
+                let self_exe_str = validate_cloak_path_str(&self_exe)?;
+                let mut wrapped = vec![self_exe_str, "_netns-bridge".to_string()];
+                for (port, sock_path) in &bridge.mappings {
+                    let s = validate_cloak_path_str(sock_path)?;
+                    wrapped.push("--map".to_string());
+                    wrapped.push(format!("{port}={s}"));
+                }
+                wrapped.push("--".to_string());
+                wrapped.extend(cfg.child_cmd.iter().cloned());
+                _host_unix_bridge = Some(bridge);
+                wrapped
+            } else {
+                _host_unix_bridge = None;
+                cfg.child_cmd.clone()
+            };
+            let bwrap_args = build_bwrap_sandbox_args(targets, &ro_targets, cfg.sandbox, &inner_cmd)?;
             let mut c = Command::new(bwrap);
             c.args(bwrap_args);
             c
@@ -1379,26 +1788,38 @@ pub fn run_cli(args: &[String]) -> Result<i32, String> {
         {
             let sb = Path::new("/usr/bin/sandbox-exec");
             if !std::fs::metadata(sb).is_ok_and(|m| m.is_file()) {
-                return Err("--hide-secrets on macOS requires /usr/bin/sandbox-exec (fail-closed)".into());
+                return Err("--sandbox / --hide-secrets on macOS requires /usr/bin/sandbox-exec (fail-closed)".into());
             }
-            let profile = build_macos_seatbelt_profile(targets)?;
+            let profile = build_macos_seatbelt_profile_with_options(
+                targets,
+                &ro_targets,
+                cfg.sandbox,
+                &proxy_ports,
+            )?;
             let mut c = Command::new(sb);
             c.arg("-p").arg(profile).arg("--").args(&cfg.child_cmd);
             c
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
-            let _ = targets;
+            let _ = (targets, &ro_targets, &proxy_ports);
             return Err(
-                "--hide-secrets is supported on Linux (bubblewrap 'bwrap') and macOS ('sandbox-exec'); on this OS keep .env outside the workspace or run inside WSL2/container (fail-closed)".into()
+                "--sandbox / --hide-secrets is supported on Linux (bubblewrap 'bwrap') and macOS ('sandbox-exec'); on this OS use WSL2/container isolation (fail-closed)".into()
             );
         }
     } else {
+        #[cfg(target_os = "linux")]
+        {
+            _host_unix_bridge = None;
+        }
         let mut c = Command::new(&cfg.child_cmd[0]);
         if cfg.child_cmd.len() > 1 { c.args(&cfg.child_cmd[1..]); }
         c
     };
     cmd.env("NULLPLANE_SHIELD", "1").env("NULLPLANE_PRESET", cfg.preset.as_str());
+    if cfg.sandbox {
+        cmd.env("NULLPLANE_SANDBOX", "1");
+    }
     if cfg.hide_secrets {
         cmd.env("NULLPLANE_HIDE_SECRETS", "1");
     }
@@ -1485,6 +1906,7 @@ mod tests {
             allow_unproxied_db: false,
             allow_ech: false,
             allow_telemetry: false,
+            sandbox: false,
             hide_secrets: false,
             hide_paths: Vec::new(),
             timeout_secs: DEFAULT_RUN_TIMEOUT_SECS,
@@ -2142,8 +2564,78 @@ mod tests {
         // 5. Dry-run output shows OS-cloaked counts cleanly
         let mut dry_cfg = test_cfg(RunPreset::Vibe, false, true);
         dry_cfg.hide_secrets = true;
-        let dry_txt = render_dry_run_plan_with_details(&dry_cfg, &resolve_allow_domains(&dry_cfg), &[], &[], Some(&targets));
+        let dry_txt = render_dry_run_plan_with_details(&dry_cfg, &resolve_allow_domains(&dry_cfg), &[], &[], Some(&targets), None);
         assert!(dry_txt.contains("Secrets     : OS-cloaked (4 secret file(s), 2 credential dir(s) hidden; .env.example kept readable)"));
+
+        // 5b. Full --sandbox kernel isolation: RO paths (~/.nullplane + .mcp.json, NOT ~/.claude.json),
+        //     bwrap --unshare-net --unshare-pid --proc /proc, macOS Seatbelt deny network-outbound, and _netns-bridge args!
+        let sb_cli = parse_run_args(&["--sandbox".into(), "--".into(), "claude".into()])
+            .unwrap()
+            .unwrap();
+        assert!(sb_cli.sandbox && sb_cli.hide_secrets);
+        std::fs::create_dir_all(home.join(".nullplane")).unwrap();
+        std::fs::write(cwd.join(".mcp.json"), "{\"mcpServers\":{}}\n").unwrap();
+        let ro = discover_ro_protected_paths(Some(&cwd), Some(&home), &targets).unwrap();
+        assert!(ro.dirs.iter().any(|p| p.ends_with(".nullplane")));
+        assert!(ro.files.iter().any(|p| p.ends_with(".mcp.json")));
+        assert!(!ro.files.iter().any(|p| p.ends_with(".claude.json")));
+
+        let sb_bwrap = build_bwrap_sandbox_args(
+            &targets,
+            &ro,
+            true,
+            &[
+                "/usr/local/bin/nullplane".into(),
+                "_netns-bridge".into(),
+                "--map".into(),
+                "41234=/tmp/np-sb/p-41234.sock".into(),
+                "--".into(),
+                "claude".into(),
+            ],
+        )
+        .unwrap();
+        assert!(sb_bwrap.iter().any(|a| a == "--unshare-net"));
+        assert!(sb_bwrap.iter().any(|a| a == "--unshare-pid"));
+        assert!(sb_bwrap.windows(2).any(|w| w[0] == "--proc" && w[1] == "/proc"));
+        assert!(sb_bwrap.windows(3).any(|w| w[0] == "--ro-bind" && w[1].ends_with(".nullplane") && w[2] == w[1]));
+        assert!(sb_bwrap.windows(3).any(|w| w[0] == "--ro-bind" && w[1].ends_with(".mcp.json") && w[2] == w[1]));
+
+        let sb_macos = build_macos_seatbelt_profile_with_options(&targets, &ro, true, &[41234, 54321]).unwrap();
+        assert!(sb_macos.contains("(deny network-outbound)\n"));
+        assert!(sb_macos.contains("(allow network-outbound (remote unix-socket))\n"));
+        assert!(sb_macos.contains("(allow network-outbound (remote ip \"localhost:41234\"))\n"));
+        assert!(sb_macos.contains("(allow network-outbound (remote ip \"localhost:54321\"))\n"));
+        assert!(sb_macos.contains("(deny file-write* (subpath \""));
+        assert!(sb_macos.contains(".nullplane\")"));
+        assert!(sb_macos.contains("(deny file-write* (literal \""));
+        assert!(sb_macos.contains(".mcp.json\")"));
+
+        let bridge_cfg = parse_netns_bridge_args(&[
+            "--map".into(),
+            "41234=/tmp/p.sock".into(),
+            "--map=54321=/tmp/db.sock".into(),
+            "--".into(),
+            "claude".into(),
+            "--version".into(),
+        ])
+        .unwrap();
+        assert_eq!(bridge_cfg.mappings.len(), 2);
+        assert_eq!(bridge_cfg.child_cmd, vec!["claude", "--version"]);
+        assert!(parse_netns_bridge_args(&["--map".into(), "0=/tmp/p.sock".into(), "--".into(), "true".into()]).is_err());
+        assert!(parse_netns_bridge_args(&["--map".into(), "8080=/tmp/p.sock".into()]).is_err());
+
+        let mut dry_sb_cfg = test_cfg(RunPreset::Vibe, false, true);
+        dry_sb_cfg.sandbox = true;
+        dry_sb_cfg.hide_secrets = true;
+        let dry_sb_txt = render_dry_run_plan_with_details(
+            &dry_sb_cfg,
+            &resolve_allow_domains(&dry_sb_cfg),
+            &[],
+            &[],
+            Some(&targets),
+            Some(&ro),
+        );
+        assert!(dry_sb_txt.contains("Sandbox     : kernel-enforced (netns/outbound-deny + PID isolation + 2 RO config/state path(s)"));
 
         // 6. Live kernel enforcement smoke test when bwrap user namespaces are available on Linux!
         #[cfg(target_os = "linux")]
