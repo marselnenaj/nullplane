@@ -70,6 +70,7 @@ Wraps Claude Code, Codex CLI, OpenClaw, or Gemini CLI with automatic HTTPS TLS-S
 
 ```sh
 nullplane run -- claude
+nullplane run --hide-secrets -- claude   # OS-cloaks .env/.env.* & ~/.ssh/~/.aws (keeps .env.example readable)
 nullplane run --preset strict --allow-host api.stripe.com -- claude
 ```
 

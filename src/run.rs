@@ -82,6 +82,38 @@ const TELEMETRY_OPTOUT_ENV_VARS: &[(&str, &str)] = &[
     ("DO_NOT_TRACK", "1"),
     ("TELEMETRY_DISABLED", "1"),
 ];
+const SECRET_CLOAK_WALK_MAX_DEPTH: usize = 4;
+const SECRET_CLOAK_WALK_MAX_ENTRIES: usize = 4096;
+const SECRET_CLOAK_SKIP_DIRS: &[&str] = &[
+    ".git",
+    "node_modules",
+    "target",
+    "dist",
+    "build",
+    ".next",
+    ".nuxt",
+    ".venv",
+    "venv",
+    "vendor",
+    "__pycache__",
+    ".cache",
+];
+const HOME_SECRET_DIRS: &[&str] = &[
+    ".ssh",
+    ".aws",
+    ".gnupg",
+    ".kube",
+    ".azure",
+    ".config/gcloud",
+];
+const HOME_SECRET_FILES: &[&str] = &[
+    ".netrc",
+    ".npmrc",
+    ".pypirc",
+    ".docker/config.json",
+    ".git-credentials",
+    ".config/gh/hosts.yml",
+];
 const PINNED_NO_PROXY: &str = "localhost,127.0.0.1,::1,[::1]";
 const DEFAULT_RUN_MAX_CONNS: usize = 256;
 const DEFAULT_RUN_TIMEOUT_SECS: u64 = 300;
@@ -143,18 +175,20 @@ pub struct RunConfig {
     pub allow_unproxied_db: bool,
     pub allow_ech: bool,
     pub allow_telemetry: bool,
+    pub hide_secrets: bool,
+    pub hide_paths: Vec<PathBuf>,
     pub timeout_secs: u64,
     pub dry_run: bool,
     pub child_cmd: Vec<String>,
 }
 
 pub fn run_usage_line() -> &'static str {
-    "  nullplane run          [--preset vibe|strict|readonly] [--mode enforce|shadow] [--allow-host <domain>] [--audit-log <path>] [--no-egress] [--no-db] [--allow-unproxied-db] [--allow-ech] [--allow-telemetry] [--timeout-secs <1..=3600>] [--dry-run] -- <cmd> [args...]"
+    "  nullplane run          [--preset vibe|strict|readonly] [--mode enforce|shadow] [--allow-host <domain>] [--audit-log <path>] [--no-egress] [--no-db] [--allow-unproxied-db] [--allow-ech] [--allow-telemetry] [--hide-secrets] [--hide-path <path>] [--timeout-secs <1..=3600>] [--dry-run] -- <cmd> [args...]"
 }
 
 fn print_run_help() {
     println!(
-        "nullplane v{} - One-Command Safe YOLO Mode Agent Shield\nUsage:\n{}\n\nOptions:\n  --preset vibe|strict|readonly  Security preset (default: vibe)\n  --mode enforce|shadow          Enforcement mode (default: enforce)\n  --allow-host <domain>          Additional allowed egress domain (repeatable)\n  --audit-log <path>             Audit JSONL path (default: ~/.nullplane/audit.jsonl)\n  --no-egress                    Disable local HTTPS/HTTP egress proxy\n  --no-db                        Disable automatic DB URL interception\n  --allow-unproxied-db           Warn instead of failing closed on TLS/multi-host/raw DB env vars\n  --allow-ech                    Allow TLS 1.3 ECH extensions through egress proxy (default: blocked)\n  --allow-telemetry              Disable automatic telemetry opt-out env vars & telemetry host denylist\n  --timeout-secs <1..=3600>      Egress tunnel idle timeout in seconds (default: 300)\n  --dry-run                      Print resolved shield plan without executing child\n  -h, --help                     Show this help message\n\nThreat Model:\n  nullplane run sets local proxy env vars (HTTPS_PROXY/HTTP_PROXY/NODE_USE_ENV_PROXY/npm/cargo) for standard clients.\n  Against hostile shells or raw sockets, pair with OS firewall, network namespace, or container egress lockdown.",
+        "nullplane v{} - One-Command Safe YOLO Mode Agent Shield\nUsage:\n{}\n\nOptions:\n  --preset vibe|strict|readonly  Security preset (default: vibe)\n  --mode enforce|shadow          Enforcement mode (default: enforce)\n  --allow-host <domain>          Additional allowed egress domain (repeatable)\n  --audit-log <path>             Audit JSONL path (default: ~/.nullplane/audit.jsonl)\n  --no-egress                    Disable local HTTPS/HTTP egress proxy\n  --no-db                        Disable automatic DB URL interception\n  --allow-unproxied-db           Warn instead of failing closed on TLS/multi-host/raw DB env vars\n  --allow-ech                    Allow TLS 1.3 ECH extensions through egress proxy (default: blocked)\n  --allow-telemetry              Disable automatic telemetry opt-out env vars & telemetry host denylist\n  --hide-secrets                 OS-cloak .env/.env.* (keeping .env.example readable) & ~/.ssh, ~/.aws, ~/.kube, ~/.netrc, ~/.npmrc (Linux bwrap / macOS Seatbelt)\n  --hide-path <path>             Additional file or directory to OS-cloak (repeatable; implies --hide-secrets)\n  --timeout-secs <1..=3600>      Egress tunnel idle timeout in seconds (default: 300)\n  --dry-run                      Print resolved shield plan without executing child\n  -h, --help                     Show this help message\n\nThreat Model:\n  nullplane run sets local proxy env vars (HTTPS_PROXY/HTTP_PROXY/NODE_USE_ENV_PROXY/npm/cargo) for standard clients.\n  With --hide-secrets, Linux bwrap / macOS Seatbelt blocks secret file reads even from same-host OAuth telemetry or bash.\n  Against hostile shells or raw sockets, pair with OS firewall, network namespace, or container egress lockdown.",
         env!("CARGO_PKG_VERSION"),
         run_usage_line()
     );
@@ -178,8 +212,9 @@ pub fn parse_run_args(args: &[String]) -> Result<Option<RunConfig>, String> {
     let (mut mode, mut mode_seen) = (EgressMode::Enforce, false);
     let mut allow_hosts: Vec<String> = Vec::new();
     let (mut audit_log, mut audit_log_explicit) = (None, false);
-    let (mut no_egress, mut no_db, mut allow_unproxied_db, mut allow_ech, mut allow_telemetry, mut dry_run) =
-        (false, false, false, false, false, false);
+    let (mut no_egress, mut no_db, mut allow_unproxied_db, mut allow_ech, mut allow_telemetry, mut hide_secrets, mut dry_run) =
+        (false, false, false, false, false, false, false);
+    let mut hide_paths: Vec<PathBuf> = Vec::new();
     let (mut timeout_secs, mut timeout_seen) = (DEFAULT_RUN_TIMEOUT_SECS, false);
     let mut child_cmd: Option<Vec<String>> = None;
 
@@ -230,6 +265,18 @@ pub fn parse_run_args(args: &[String]) -> Result<Option<RunConfig>, String> {
         else if a == "--allow-unproxied-db" { allow_unproxied_db = true; }
         else if a == "--allow-ech" { allow_ech = true; }
         else if a == "--allow-telemetry" { allow_telemetry = true; }
+        else if a == "--hide-secrets" { hide_secrets = true; }
+        else if a == "--hide-path" || a.starts_with("--hide-path=") {
+            let v = take_flag_val(args, &mut i, "--hide-path")?;
+            if v.trim().is_empty() || v.bytes().any(|b| matches!(b, b'\0' | b'\r' | b'\n')) {
+                return Err(format!("invalid --hide-path '{v}'"));
+            }
+            hide_secrets = true;
+            let p = PathBuf::from(v);
+            if !hide_paths.iter().any(|x| x == &p) {
+                hide_paths.push(p);
+            }
+        }
         else if a == "--dry-run" { dry_run = true; }
         else { return Err(format!("unknown run flag '{a}' (use '-- <cmd> [args...]')")); }
         i += 1;
@@ -250,6 +297,8 @@ pub fn parse_run_args(args: &[String]) -> Result<Option<RunConfig>, String> {
         allow_unproxied_db,
         allow_ech,
         allow_telemetry,
+        hide_secrets,
+        hide_paths,
         timeout_secs,
         dry_run,
         child_cmd,
@@ -895,9 +944,307 @@ fn start_shield_db_proxies(
     Ok((active, Some(pool)))
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SecretCloakTargets {
+    pub dirs: Vec<PathBuf>,
+    pub files: Vec<PathBuf>,
+}
+
+impl SecretCloakTargets {
+    pub fn total_count(&self) -> usize {
+        self.dirs.len() + self.files.len()
+    }
+}
+
+/// Returns `true` for `.env` and `.env.*` secret files while keeping safe example/template files
+/// (`.env.example`, `.env.sample`, `.env.template`, `.env.dist`, `.env.schema`, `.env.defaults`)
+/// readable so coding agents still know expected variable names.
+pub fn is_cloaked_env_filename(name: &str) -> bool {
+    let low = name.to_ascii_lowercase();
+    if low == ".env" {
+        return true;
+    }
+    if !low.starts_with(".env.") {
+        return false;
+    }
+    for safe_suffix in [
+        ".example",
+        ".sample",
+        ".template",
+        ".dist",
+        ".schema",
+        ".defaults",
+    ] {
+        if low.ends_with(safe_suffix) {
+            return false;
+        }
+    }
+    true
+}
+
+fn validate_cloak_path_str(p: &Path) -> Result<String, String> {
+    let s = p
+        .to_str()
+        .ok_or_else(|| format!("non-UTF-8 secret cloak path '{}' (fail-closed)", p.display()))?;
+    if s.is_empty() || s.bytes().any(|b| matches!(b, b'\0' | b'\r' | b'\n')) {
+        return Err(format!("invalid control characters in cloak path '{}'", p.display()));
+    }
+    Ok(s.to_string())
+}
+
+fn push_unique_path(list: &mut Vec<PathBuf>, p: PathBuf) {
+    if !list.iter().any(|existing| existing == &p) {
+        list.push(p);
+    }
+}
+
+fn expand_user_hide_path(raw: &Path, cwd: Option<&Path>, home: Option<&Path>) -> Result<PathBuf, String> {
+    let s = validate_cloak_path_str(raw)?;
+    if s == "~" {
+        return home
+            .map(Path::to_path_buf)
+            .ok_or_else(|| "cannot expand '~' in --hide-path (HOME not set)".to_string());
+    }
+    if let Some(rest) = s.strip_prefix("~/").or_else(|| s.strip_prefix("~\\")) {
+        let h = home.ok_or_else(|| "cannot expand '~/' in --hide-path (HOME not set)".to_string())?;
+        return Ok(h.join(rest));
+    }
+    if raw.is_absolute() {
+        Ok(raw.to_path_buf())
+    } else if let Some(c) = cwd {
+        Ok(c.join(raw))
+    } else {
+        Ok(raw.to_path_buf())
+    }
+}
+
+fn walk_workspace_secret_env_files(
+    dir: &Path,
+    depth: usize,
+    visited: &mut usize,
+    files: &mut Vec<PathBuf>,
+) {
+    if depth > SECRET_CLOAK_WALK_MAX_DEPTH || *visited >= SECRET_CLOAK_WALK_MAX_ENTRIES {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<std::fs::DirEntry> = rd.filter_map(Result::ok).collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        if *visited >= SECRET_CLOAK_WALK_MAX_ENTRIES {
+            break;
+        }
+        *visited += 1;
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        let fname = entry.file_name();
+        let Some(name_str) = fname.to_str() else {
+            continue;
+        };
+        let ft = meta.file_type();
+        if ft.is_dir() {
+            if SECRET_CLOAK_SKIP_DIRS.iter().any(|&skip| skip == name_str) {
+                continue;
+            }
+            walk_workspace_secret_env_files(&path, depth + 1, visited, files);
+        } else if (ft.is_file() || ft.is_symlink()) && is_cloaked_env_filename(name_str) {
+            if ft.is_symlink() {
+                if let Ok(canon) = std::fs::canonicalize(&path) {
+                    if std::fs::metadata(&canon).is_ok_and(|m| m.is_file()) {
+                        push_unique_path(files, canon);
+                    }
+                }
+            } else {
+                let resolved = std::fs::canonicalize(&path).unwrap_or(path);
+                push_unique_path(files, resolved);
+            }
+        }
+    }
+}
+
+/// Discovers workspace `.env` files, home credential directories/files (`~/.ssh`, `~/.aws`,
+/// `~/.gnupg`, `~/.kube`, `~/.azure`, `~/.config/gcloud`, `~/.netrc`, `~/.npmrc`, `~/.pypirc`,
+/// `~/.docker/config.json`, `~/.git-credentials`, `~/.config/gh/hosts.yml`), and explicit
+/// `--hide-path` targets for OS-level cloaking.
+pub fn discover_secret_cloak_targets(
+    cwd: Option<&Path>,
+    home: Option<&Path>,
+    extra_paths: &[PathBuf],
+) -> Result<SecretCloakTargets, String> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut files: Vec<PathBuf> = Vec::new();
+
+    if let Some(c) = cwd {
+        let mut visited = 0usize;
+        walk_workspace_secret_env_files(c, 0, &mut visited, &mut files);
+    }
+
+    if let Some(h) = home {
+        for &rel in HOME_SECRET_DIRS {
+            let p = h.join(rel);
+            if let Ok(meta) = std::fs::symlink_metadata(&p) {
+                if meta.file_type().is_dir() {
+                    let resolved = std::fs::canonicalize(&p).unwrap_or(p);
+                    push_unique_path(&mut dirs, resolved);
+                }
+            }
+        }
+        for &rel in HOME_SECRET_FILES {
+            let p = h.join(rel);
+            if let Ok(meta) = std::fs::symlink_metadata(&p) {
+                if meta.file_type().is_file() {
+                    let resolved = std::fs::canonicalize(&p).unwrap_or(p);
+                    push_unique_path(&mut files, resolved);
+                } else if meta.file_type().is_symlink() {
+                    if let Ok(canon) = std::fs::canonicalize(&p) {
+                        if std::fs::metadata(&canon).is_ok_and(|m| m.is_file()) {
+                            push_unique_path(&mut files, canon);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for raw in extra_paths {
+        let expanded = expand_user_hide_path(raw, cwd, home)?;
+        let meta = std::fs::metadata(&expanded).map_err(|e| {
+            format!(
+                "--hide-path '{}' does not exist or is unreadable ({e}); refusing to run uncloaked (fail-closed)",
+                expanded.display()
+            )
+        })?;
+        let resolved = std::fs::canonicalize(&expanded).unwrap_or(expanded);
+        validate_cloak_path_str(&resolved)?;
+        if meta.is_dir() {
+            push_unique_path(&mut dirs, resolved);
+        } else if meta.is_file() {
+            push_unique_path(&mut files, resolved);
+        } else {
+            return Err(format!(
+                "--hide-path '{}' is neither a regular file nor directory (fail-closed)",
+                resolved.display()
+            ));
+        }
+    }
+
+    for p in dirs.iter().chain(files.iter()) {
+        validate_cloak_path_str(p)?;
+    }
+
+    // Sort shortest-first so parent dirs prune nested dirs/files (required for clean bwrap mounts!).
+    dirs.sort_by(|a, b| a.components().count().cmp(&b.components().count()).then_with(|| a.cmp(b)));
+    let mut pruned_dirs: Vec<PathBuf> = Vec::with_capacity(dirs.len());
+    for d in dirs {
+        if !pruned_dirs.iter().any(|parent| d.starts_with(parent)) {
+            pruned_dirs.push(d);
+        }
+    }
+    files.sort();
+    files.dedup();
+    let pruned_files: Vec<PathBuf> = files
+        .into_iter()
+        .filter(|f| !pruned_dirs.iter().any(|parent| f.starts_with(parent)))
+        .collect();
+
+    Ok(SecretCloakTargets {
+        dirs: pruned_dirs,
+        files: pruned_files,
+    })
+}
+
+/// Builds deterministic `bwrap` arguments that bind-mount `/` and shadow every cloaked directory
+/// with an empty read-only tmpfs and every cloaked file with read-only `/dev/null`.
+pub fn build_bwrap_args(
+    targets: &SecretCloakTargets,
+    child_cmd: &[String],
+) -> Result<Vec<String>, String> {
+    if child_cmd.is_empty() || child_cmd[0].is_empty() {
+        return Err("missing child command for bwrap secret cloaking".into());
+    }
+    let mut args = vec![
+        "--dev-bind".to_string(),
+        "/".to_string(),
+        "/".to_string(),
+        "--die-with-parent".to_string(),
+    ];
+    for dir in &targets.dirs {
+        let s = validate_cloak_path_str(dir)?;
+        args.push("--tmpfs".to_string());
+        args.push(s.clone());
+        args.push("--remount-ro".to_string());
+        args.push(s);
+    }
+    for file in &targets.files {
+        let s = validate_cloak_path_str(file)?;
+        args.push("--ro-bind".to_string());
+        args.push("/dev/null".to_string());
+        args.push(s);
+    }
+    args.push("--".to_string());
+    args.extend(child_cmd.iter().cloned());
+    Ok(args)
+}
+
+fn escape_seatbelt_str(raw: &str) -> Result<String, String> {
+    if raw.bytes().any(|b| matches!(b, b'\0' | b'\r' | b'\n')) {
+        return Err(format!("control characters rejected in Seatbelt path '{raw}'"));
+    }
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            c => out.push(c),
+        }
+    }
+    Ok(out)
+}
+
+/// Builds a minimal macOS Seatbelt (`sandbox-exec -p`) profile that denies read/write access to
+/// every cloaked secret directory and file while keeping the rest of the agent workflow intact.
+pub fn build_macos_seatbelt_profile(targets: &SecretCloakTargets) -> Result<String, String> {
+    use std::fmt::Write;
+    let mut prof = String::from("(version 1)\n(allow default)\n");
+    for dir in &targets.dirs {
+        let s = validate_cloak_path_str(dir)?;
+        let esc = escape_seatbelt_str(&s)?;
+        let _ = writeln!(prof, "(deny file-read* file-write* (subpath \"{esc}\"))");
+    }
+    for file in &targets.files {
+        let s = validate_cloak_path_str(file)?;
+        let esc = escape_seatbelt_str(&s)?;
+        let _ = writeln!(prof, "(deny file-read* file-write* (literal \"{esc}\"))");
+    }
+    Ok(prof)
+}
+
+#[cfg(target_os = "linux")]
+fn find_bwrap_binary() -> Option<PathBuf> {
+    for direct in ["/usr/bin/bwrap", "/bin/bwrap", "/usr/local/bin/bwrap"] {
+        let p = PathBuf::from(direct);
+        if std::fs::metadata(&p).is_ok_and(|m| m.is_file()) {
+            return Some(p);
+        }
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let cand = dir.join("bwrap");
+            if std::fs::metadata(&cand).is_ok_and(|m| m.is_file()) {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
 pub fn render_dry_run_plan(cfg: &RunConfig, db_targets: &[DiscoveredDbVar]) -> String {
     let domains = resolve_allow_domains(cfg);
-    render_dry_run_plan_with_details(cfg, &domains, db_targets, &[])
+    render_dry_run_plan_with_details(cfg, &domains, db_targets, &[], None)
 }
 
 fn render_dry_run_plan_with_details(
@@ -905,6 +1252,7 @@ fn render_dry_run_plan_with_details(
     domains: &[String],
     db_targets: &[DiscoveredDbVar],
     db_warnings: &[String],
+    cloak_targets: Option<&SecretCloakTargets>,
 ) -> String {
     use std::fmt::Write;
     let mut s = String::new();
@@ -939,6 +1287,13 @@ fn render_dry_run_plan_with_details(
             DEFAULT_TELEMETRY_DENY_DOMAINS.len()
         );
     }
+    if cfg.hide_secrets {
+        let (fc, dc) = cloak_targets.map(|t| (t.files.len(), t.dirs.len())).unwrap_or((0, 0));
+        let _ = writeln!(
+            s,
+            "  Secrets     : OS-cloaked ({fc} secret file(s), {dc} credential dir(s) hidden; .env.example kept readable)"
+        );
+    }
     if cfg.no_db {
         let _ = writeln!(s, "  DB Shield   : disabled (--no-db)");
     } else if db_targets.is_empty() {
@@ -969,8 +1324,28 @@ pub fn run_cli(args: &[String]) -> Result<i32, String> {
     } else {
         inspect_db_env_vars_from(std::env::vars(), fail_closed_unproxied)
     };
+    let cloak_targets = if cfg.hide_secrets {
+        let cwd = std::env::current_dir().ok();
+        let home = platform::home_dir();
+        Some(discover_secret_cloak_targets(
+            cwd.as_deref(),
+            home.as_deref(),
+            &cfg.hide_paths,
+        )?)
+    } else {
+        None
+    };
     if cfg.dry_run {
-        print!("{}", render_dry_run_plan_with_details(&cfg, &allow_domains, &db_scan.targets, &db_scan.warnings));
+        print!(
+            "{}",
+            render_dry_run_plan_with_details(
+                &cfg,
+                &allow_domains,
+                &db_scan.targets,
+                &db_scan.warnings,
+                cloak_targets.as_ref(),
+            )
+        );
         return Ok(0);
     }
     for w in &db_scan.warnings {
@@ -989,9 +1364,44 @@ pub fn run_cli(args: &[String]) -> Result<i32, String> {
     };
     let (db_list, db_pool) = if cfg.no_db { (Vec::new(), None) } else { start_shield_db_proxies(&cfg, &db_scan.targets, audit.clone())? };
 
-    let mut cmd = Command::new(&cfg.child_cmd[0]);
-    if cfg.child_cmd.len() > 1 { cmd.args(&cfg.child_cmd[1..]); }
+    let mut cmd = if let Some(ref targets) = cloak_targets {
+        #[cfg(target_os = "linux")]
+        {
+            let bwrap = find_bwrap_binary().ok_or_else(|| {
+                "--hide-secrets on Linux requires bubblewrap ('bwrap') on PATH; install 'bubblewrap' or omit --hide-secrets (fail-closed)".to_string()
+            })?;
+            let bwrap_args = build_bwrap_args(targets, &cfg.child_cmd)?;
+            let mut c = Command::new(bwrap);
+            c.args(bwrap_args);
+            c
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let sb = Path::new("/usr/bin/sandbox-exec");
+            if !std::fs::metadata(sb).is_ok_and(|m| m.is_file()) {
+                return Err("--hide-secrets on macOS requires /usr/bin/sandbox-exec (fail-closed)".into());
+            }
+            let profile = build_macos_seatbelt_profile(targets)?;
+            let mut c = Command::new(sb);
+            c.arg("-p").arg(profile).arg("--").args(&cfg.child_cmd);
+            c
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = targets;
+            return Err(
+                "--hide-secrets is supported on Linux (bubblewrap 'bwrap') and macOS ('sandbox-exec'); on this OS keep .env outside the workspace or run inside WSL2/container (fail-closed)".into()
+            );
+        }
+    } else {
+        let mut c = Command::new(&cfg.child_cmd[0]);
+        if cfg.child_cmd.len() > 1 { c.args(&cfg.child_cmd[1..]); }
+        c
+    };
     cmd.env("NULLPLANE_SHIELD", "1").env("NULLPLANE_PRESET", cfg.preset.as_str());
+    if cfg.hide_secrets {
+        cmd.env("NULLPLANE_HIDE_SECRETS", "1");
+    }
     if !cfg.allow_telemetry {
         for &(k, v) in TELEMETRY_OPTOUT_ENV_VARS {
             cmd.env(k, v);
@@ -1075,6 +1485,8 @@ mod tests {
             allow_unproxied_db: false,
             allow_ech: false,
             allow_telemetry: false,
+            hide_secrets: false,
+            hide_paths: Vec::new(),
             timeout_secs: DEFAULT_RUN_TIMEOUT_SECS,
             dry_run: false,
             child_cmd: vec!["true".into()],
@@ -1616,5 +2028,143 @@ mod tests {
                 assert_eq!(check_opt_out, 0);
             }
         }
+    }
+
+    #[test]
+    fn test_hide_secrets_discovery_bwrap_args_seatbelt_profile_and_live_cloak() {
+        // 1. Filename classifier: cloaks real .env files, preserves safe templates/examples!
+        for secret_name in [
+            ".env",
+            ".ENV",
+            ".env.local",
+            ".env.production",
+            ".env.prod",
+            ".env.development",
+            ".env.staging",
+            ".env.secret",
+            ".env.keys",
+        ] {
+            assert!(
+                is_cloaked_env_filename(secret_name),
+                "MUST cloak secret env file {secret_name}"
+            );
+        }
+        for safe_name in [
+            ".env.example",
+            ".env.sample",
+            ".env.template",
+            ".env.dist",
+            ".env.schema",
+            ".env.defaults",
+            ".env.local.example",
+            "env.ts",
+            "README.md",
+        ] {
+            assert!(
+                !is_cloaked_env_filename(safe_name),
+                "MUST keep template/non-env file readable: {safe_name}"
+            );
+        }
+
+        // 2. CLI parsing for --hide-secrets and --hide-path (implies --hide-secrets, rejects invalid!)
+        let parsed = parse_run_args(&[
+            "--hide-path".into(),
+            "./secrets.json".into(),
+            "--hide-path=./keys".into(),
+            "--".into(),
+            "claude".into(),
+        ])
+        .unwrap()
+        .unwrap();
+        assert!(parsed.hide_secrets);
+        assert_eq!(parsed.hide_paths.len(), 2);
+        assert!(parse_run_args(&["--hide-path=".into(), "--".into(), "claude".into()]).is_err());
+
+        // 3. Discovery across workspace + home + extra --hide-path, skipping .git/node_modules and keeping .env.example!
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let base = std::env::temp_dir().join(format!("np-hide-sec-{}-{ts}", std::process::id()));
+        let cwd = base.join("repo");
+        let home = base.join("home");
+        std::fs::create_dir_all(cwd.join("apps/api")).unwrap();
+        std::fs::create_dir_all(cwd.join("node_modules/pkg")).unwrap();
+        std::fs::create_dir_all(home.join(".ssh")).unwrap();
+        std::fs::create_dir_all(home.join(".aws")).unwrap();
+        std::fs::write(cwd.join(".env"), "STRIPE_KEY=sk_live_REAL_SECRET_999\n").unwrap();
+        std::fs::write(cwd.join(".env.example"), "STRIPE_KEY=sk_live_replace_me\n").unwrap();
+        std::fs::write(cwd.join("apps/api/.env.production"), "DB_PASS=prod_secret\n").unwrap();
+        std::fs::write(cwd.join("node_modules/pkg/.env"), "IGNORED=1\n").unwrap();
+        std::fs::write(cwd.join("extra-secret.json"), "{\"api\":\"secret\"}\n").unwrap();
+        std::fs::write(home.join(".ssh/id_ed25519"), "PRIVATE_SSH_KEY\n").unwrap();
+        std::fs::write(home.join(".aws/credentials"), "aws_secret_access_key=SECRET\n").unwrap();
+        std::fs::write(home.join(".netrc"), "machine api.example.com password TOPSECRET\n").unwrap();
+        std::fs::write(home.join(".claude.json"), "{\"oauth\":\"keep\"}\n").unwrap();
+
+        let targets = discover_secret_cloak_targets(
+            Some(&cwd),
+            Some(&home),
+            &[PathBuf::from("extra-secret.json")],
+        )
+        .expect("discovery succeeds");
+        assert!(targets.files.iter().any(|p| p.ends_with(".env")));
+        assert!(targets.files.iter().any(|p| p.ends_with(".env.production")));
+        assert!(targets.files.iter().any(|p| p.ends_with("extra-secret.json")));
+        assert!(targets.files.iter().any(|p| p.ends_with(".netrc")));
+        assert!(!targets.files.iter().any(|p| p.ends_with(".env.example")));
+        assert!(!targets.files.iter().any(|p| p.to_string_lossy().contains("node_modules")));
+        assert!(!targets.files.iter().any(|p| p.ends_with(".claude.json")));
+        assert!(targets.dirs.iter().any(|p| p.ends_with(".ssh")));
+        assert!(targets.dirs.iter().any(|p| p.ends_with(".aws")));
+
+        // Missing explicit --hide-path MUST fail closed!
+        assert!(
+            discover_secret_cloak_targets(Some(&cwd), Some(&home), &[PathBuf::from("does-not-exist.env")]).is_err()
+        );
+
+        // 4. Deterministic bwrap argv & macOS Seatbelt profile verification
+        let bwrap_args = build_bwrap_args(&targets, &["claude".into(), "--help".into()]).unwrap();
+        assert_eq!(&bwrap_args[..4], &["--dev-bind", "/", "/", "--die-with-parent"]);
+        assert!(bwrap_args.windows(2).any(|w| w[0] == "--tmpfs" && w[1].ends_with(".ssh")));
+        assert!(bwrap_args.windows(2).any(|w| w[0] == "--remount-ro" && w[1].ends_with(".ssh")));
+        assert!(bwrap_args.windows(3).any(|w| w[0] == "--ro-bind" && w[1] == "/dev/null" && w[2].ends_with(".env")));
+        assert_eq!(&bwrap_args[bwrap_args.len() - 3..], &["--", "claude", "--help"]);
+
+        let sb_prof = build_macos_seatbelt_profile(&targets).unwrap();
+        assert!(sb_prof.starts_with("(version 1)\n(allow default)\n"));
+        assert!(sb_prof.contains("(deny file-read* file-write* (subpath \""));
+        assert!(sb_prof.contains("(deny file-read* file-write* (literal \""));
+        assert!(sb_prof.contains(".ssh\")"));
+        assert!(sb_prof.contains(".env\")"));
+        assert!(!sb_prof.contains(".env.example"));
+
+        // 5. Dry-run output shows OS-cloaked counts cleanly
+        let mut dry_cfg = test_cfg(RunPreset::Vibe, false, true);
+        dry_cfg.hide_secrets = true;
+        let dry_txt = render_dry_run_plan_with_details(&dry_cfg, &resolve_allow_domains(&dry_cfg), &[], &[], Some(&targets));
+        assert!(dry_txt.contains("Secrets     : OS-cloaked (4 secret file(s), 2 credential dir(s) hidden; .env.example kept readable)"));
+
+        // 6. Live kernel enforcement smoke test when bwrap user namespaces are available on Linux!
+        #[cfg(target_os = "linux")]
+        if let Some(bwrap) = find_bwrap_binary() {
+            let probe_ok = Command::new(&bwrap)
+                .args(["--dev-bind", "/", "/", "--", "/bin/true"])
+                .status()
+                .is_ok_and(|s| s.success());
+            if probe_ok {
+                let env_str = cwd.join(".env").to_string_lossy().into_owned();
+                let ex_str = cwd.join(".env.example").to_string_lossy().into_owned();
+                let ssh_str = home.join(".ssh").to_string_lossy().into_owned();
+                let script = format!(
+                    "test ! -s '{env_str}' && grep -q 'sk_live_replace_me' '{ex_str}' && test -z \"$(ls -A '{ssh_str}')\""
+                );
+                let args = build_bwrap_args(&targets, &["/bin/sh".into(), "-c".into(), script]).unwrap();
+                let st = Command::new(&bwrap).args(args).status().unwrap();
+                assert!(st.success(), "live bwrap cloaking MUST hide .env and ~/.ssh while keeping .env.example readable");
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
