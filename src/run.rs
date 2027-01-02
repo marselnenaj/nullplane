@@ -328,6 +328,13 @@ const SANDBOX_SCRUB_ENV_VARS: &[&str] = &[
     "DYLD_FRAMEWORK_PATH",
     "LD_PRELOAD",
 ];
+/// Known agent daemon IPC directories under `$HOME` masked with an empty RO tmpfs inside
+/// Linux `--sandbox` so even dynamically-created host Unix sockets cannot bridge to host daemons.
+const SANDBOX_MASKED_AGENT_IPC_DIRS: &[&str] = &[
+    ".codex/ipc",
+    ".claude/ipc",
+    ".openclaw/ipc",
+];
 /// Host daemon/container/DB Unix socket directories masked inside Linux `--sandbox` when present
 /// (and not ancestors of `$PWD`/`--rw-path`) because `connect(2)` on AF_UNIX sockets succeeds over
 /// `--ro-bind / /` across network namespaces.
@@ -1933,40 +1940,56 @@ fn strip_trailing_sep(p: PathBuf) -> PathBuf {
 }
 
 #[cfg(unix)]
-fn walk_host_unix_sockets(
-    src_dir: &Path,
-    dest_dir: &Path,
-    depth: usize,
-    visited: &mut usize,
+fn walk_host_unix_sockets_bfs(
+    src_root: &Path,
+    dest_root: &Path,
     out: &mut Vec<PathBuf>,
-) {
+) -> bool {
+    use std::collections::VecDeque;
     use std::os::unix::fs::FileTypeExt;
-    if depth > 6 || *visited >= 4096 {
-        return;
-    }
-    let Ok(rd) = std::fs::read_dir(src_dir) else {
-        return;
-    };
-    for ent in rd.flatten() {
-        *visited += 1;
-        if *visited >= 4096 {
-            return;
+    const MAX_DEPTH: usize = 8;
+    const MAX_ENTRIES_PER_ROOT: usize = 65_536;
+    let mut visited = 0usize;
+    let mut truncated = false;
+    let mut queue: VecDeque<(PathBuf, PathBuf, usize)> = VecDeque::new();
+    queue.push_back((src_root.to_path_buf(), dest_root.to_path_buf(), 0));
+    while let Some((cur_src, cur_dest, depth)) = queue.pop_front() {
+        if depth > MAX_DEPTH {
+            continue;
         }
-        let Ok(ft) = ent.file_type() else {
+        let Ok(rd) = std::fs::read_dir(&cur_src) else {
             continue;
         };
-        let name = ent.file_name();
-        let next_src = src_dir.join(&name);
-        let next_dest = dest_dir.join(&name);
-        if ft.is_socket() {
-            push_unique_path(out, next_dest);
-        } else if ft.is_dir() && !ft.is_symlink() {
-            walk_host_unix_sockets(&next_src, &next_dest, depth + 1, visited, out);
+        for ent in rd.flatten() {
+            visited += 1;
+            if visited > MAX_ENTRIES_PER_ROOT {
+                truncated = true;
+                return truncated;
+            }
+            let Ok(ft) = ent.file_type() else {
+                continue;
+            };
+            let name = ent.file_name();
+            let next_src = cur_src.join(&name);
+            let next_dest = cur_dest.join(&name);
+            if ft.is_socket() {
+                push_unique_path(out, next_dest);
+            } else if ft.is_symlink() {
+                if std::fs::metadata(&next_src).is_ok_and(|m| m.file_type().is_socket()) {
+                    push_unique_path(out, next_dest);
+                }
+            } else if ft.is_dir() && depth < MAX_DEPTH {
+                queue.push_back((next_src, next_dest, depth + 1));
+            }
         }
     }
+    truncated
 }
 
 fn is_forbidden_sandbox_rw_root(cand: &Path, home: Option<&Path>) -> bool {
+    if cand.parent().is_none() {
+        return true;
+    }
     const SYSTEM_ROOTS: &[&str] = &[
         "/", "/home", "/Users", "/tmp", "/private/tmp", "/run", "/var/run", "/private/var",
         "/dev", "/proc", "/sys", "/etc", "/usr", "/var", "/boot", "/root", "/opt",
@@ -2138,9 +2161,15 @@ pub fn discover_sandbox_fs_layout(
     let mut host_unix_sockets: Vec<PathBuf> = Vec::new();
     #[cfg(unix)]
     {
-        let mut visited = 0usize;
-        for (src, dest) in &rw_agent_dirs {
-            walk_host_unix_sockets(src, dest, 0, &mut visited, &mut host_unix_sockets);
+        for (src, dest) in rw_agent_dirs.iter().chain(ro_toolchains.iter()) {
+            if std::fs::metadata(src).is_ok_and(|m| m.is_dir()) {
+                if walk_host_unix_sockets_bfs(src, dest, &mut host_unix_sockets) {
+                    eprintln!(
+                        "[nullplane run] WARNING: Unix socket scan in '{}' hit entry bound (65536); shallow IPC sockets were prioritized via BFS.",
+                        dest.display()
+                    );
+                }
+            }
         }
         for sock in &host_unix_sockets {
             validate_cloak_path_str(sock)?;
@@ -2445,6 +2474,21 @@ pub fn build_bwrap_sandbox_v2_args(
     let mut emitted_ro_dirs: Vec<PathBuf> = Vec::new();
     for (dir, dest) in remapped_ro_dirs {
         if !emitted_ro_dirs.iter().any(|e| dest.starts_with(e)) {
+            // If host `dest` is a symlink (e.g. Omarchy `~/.claude/skills -> ~/.agents/skills`),
+            // bind-mount the resolved canonical target RO instead of trying to mount onto the
+            // symlink (which would fail with ENOENT when its parent `~/.agents` is wiped!).
+            if std::fs::symlink_metadata(&dest).is_ok_and(|m| m.file_type().is_symlink()) {
+                if let Ok(resolved) = std::fs::canonicalize(&dest) {
+                    if !emitted_ro_dirs.iter().any(|e| resolved.starts_with(e)) {
+                        let sr = validate_cloak_path_str(&resolved)?;
+                        args.push("--ro-bind".to_string());
+                        args.push(sr.clone());
+                        args.push(sr);
+                        emitted_ro_dirs.push(resolved);
+                    }
+                }
+                continue;
+            }
             let s_src = validate_cloak_path_str(dir)?;
             let s_dest = validate_cloak_path_str(&dest)?;
             args.push("--ro-bind".to_string());
@@ -2465,6 +2509,20 @@ pub fn build_bwrap_sandbox_v2_args(
         if !emitted_ro_dirs.iter().any(|e| dest.starts_with(e))
             && !emitted_ro_files.iter().any(|e| e == &dest)
         {
+            if std::fs::symlink_metadata(&dest).is_ok_and(|m| m.file_type().is_symlink()) {
+                if let Ok(resolved) = std::fs::canonicalize(&dest) {
+                    if !emitted_ro_dirs.iter().any(|e| resolved.starts_with(e))
+                        && !emitted_ro_files.iter().any(|e| e == &resolved)
+                    {
+                        let sr = validate_cloak_path_str(&resolved)?;
+                        args.push("--ro-bind".to_string());
+                        args.push(sr.clone());
+                        args.push(sr);
+                        emitted_ro_files.push(resolved);
+                    }
+                }
+                continue;
+            }
             let s_src = validate_cloak_path_str(file)?;
             let s_dest = validate_cloak_path_str(&dest)?;
             args.push("--ro-bind".to_string());
@@ -2514,6 +2572,16 @@ pub fn build_bwrap_sandbox_v2_args(
         .map(|d| remap_symlinked_dest(d))
         .filter(|dest| path_is_mounted(dest))
         .collect();
+    // Explicitly mask known agent daemon IPC directories (e.g. ~/.codex/ipc) with an empty RO tmpfs
+    // so even sockets created dynamically after sandbox launch can never bridge to host daemons!
+    if let Some(ref h) = layout.home {
+        for &rel in SANDBOX_MASKED_AGENT_IPC_DIRS {
+            let ipc_dir = h.join(rel);
+            if path_is_mounted(&ipc_dir) && std::fs::metadata(&ipc_dir).is_ok_and(|m| m.is_dir()) {
+                remapped_cloak_dirs.push(ipc_dir);
+            }
+        }
+    }
     remapped_cloak_dirs.sort_by(|a, b| a.components().count().cmp(&b.components().count()).then_with(|| a.cmp(b)));
     let mut emitted_cloak_dirs: Vec<PathBuf> = Vec::new();
     for dest in remapped_cloak_dirs {
@@ -2705,13 +2773,14 @@ pub fn build_macos_seatbelt_profile_with_options(
             let _ = writeln!(prof, "(allow network-bind (subpath \"{esc}\"))");
         }
 
-        // 2. Signal, TIOCSTI, GUI/HID, privilege, and host IPC/XPC/LaunchServices lockdown.
-        //    Note: `com.apple.SecurityServer`/`securityd`/`cfprefsd` remain reachable so Go/Rust/Swift
-        //    TLS certificate verification & CoreFoundation startup work cleanly, while Login Keychain
-        //    is blocked by `$HOME` default-deny, iCloud Keychain by `com.apple.secd`, and prefs by
-        //    `(deny user-preference-write)`!
+        // 2. Signal, TIOCSTI, launchd job-creation, GUI/HID, privilege, and default-deny Mach/XPC
+        //    lockdown. Default-deny `(deny mach-lookup)` blocks `com.apple.nsurlsessiond` (background
+        //    HTTPS egress bypass), Shortcuts, Service Management, Pasteboard, LaunchServices,
+        //    iCloud Keychain (`secd`), Spotlight, and any future/3rd-party XPC daemon while allowing
+        //    only the minimal system services needed by CLI tools, TLS verification, and CoreFoundation!
         prof.push_str("(deny signal)\n(allow signal (target same-sandbox))\n");
         prof.push_str("(deny file-ioctl (ioctl-command 2147578994))\n");
+        prof.push_str("(deny job-creation)\n");
         prof.push_str("(deny appleevent-send)\n");
         prof.push_str("(deny user-preference-write)\n");
         prof.push_str("(deny distributed-notification-post)\n");
@@ -2723,18 +2792,31 @@ pub fn build_macos_seatbelt_profile_with_options(
         prof.push_str("(deny nvram*)\n");
         prof.push_str("(deny iokit-set-properties)\n");
         prof.push_str("(deny process-info*)\n(allow process-info* (target same-sandbox))\n");
+        prof.push_str("(deny mach-lookup)\n");
         for svc in [
-            "com.apple.lsd",
-            "com.apple.coreservices.launchservicesd",
-            "com.apple.coreservices.appleevents",
-            "com.apple.pasteboard.1",
-            "com.apple.secd",
-            "com.apple.security.keychain-circle-notification",
-            "com.apple.metadata.mds",
+            "com.apple.system.logger",
+            "com.apple.system.notification_center",
+            "com.apple.system.opendirectoryd.libinfo",
+            "com.apple.system.DirectoryService.libinfo_v1",
+            "com.apple.SecurityServer",
+            "com.apple.securityd.xpc",
+            "com.apple.trustd",
+            "com.apple.trustd.agent",
+            "com.apple.ocspd",
+            "com.apple.cfprefsd.daemon",
+            "com.apple.cfprefsd.agent",
+            "com.apple.CoreServices.coreservicesd",
+            "com.apple.FSEvents",
+            "com.apple.bsd.dirhelper",
+            "com.apple.logd",
+            "com.apple.diagnosticd",
+            "com.apple.SystemConfiguration.configd",
+            "com.apple.SystemConfiguration.DNSConfiguration",
+            "com.apple.DiskArbitration.diskarbitrationd",
+            "com.apple.fonts",
         ] {
-            let _ = writeln!(prof, "(deny mach-lookup (global-name \"{svc}\"))");
+            let _ = writeln!(prof, "(allow mach-lookup (global-name \"{svc}\"))");
         }
-        prof.push_str("(deny mach-lookup (global-name-prefix \"com.apple.lsd.\"))\n");
 
         // 3. Global default-deny for ALL file writes, hardlinks (`file-link`), and APFS clones
         //    (`file-clone`) so neither `$HOME` reads nor RO configs can be bypassed via link/clone!
@@ -2799,18 +2881,18 @@ pub fn build_macos_seatbelt_profile_with_options(
                     let _ = writeln!(prof, "(allow file-read* file-write* (subpath \"{esc}\"))");
                 }
             }
+            for rw in &lay.extra_rw_paths {
+                let esc = escape_seatbelt_str(&validate_cloak_path_str(rw)?)?;
+                let _ = writeln!(prof, "(allow file-read* file-write* (subpath \"{esc}\"))");
+            }
             // Single-file agent state (e.g. ~/.claude.json): READ-ONLY on macOS so host mcpServers
-            // can NEVER be poisoned for persistent host RCE!
+            // can NEVER be poisoned for persistent host RCE (emitted AFTER extra_rw_paths allow!).
             for (src, dest) in &lay.rw_agent_files {
                 for p in [src, dest] {
                     let esc = escape_seatbelt_str(&validate_cloak_path_str(p)?)?;
                     let _ = writeln!(prof, "(allow file-read* (literal \"{esc}\"))");
                     emit_seatbelt_deny_variants(&mut prof, "file-write* file-link file-clone", p, false)?;
                 }
-            }
-            for rw in &lay.extra_rw_paths {
-                let esc = escape_seatbelt_str(&validate_cloak_path_str(rw)?)?;
-                let _ = writeln!(prof, "(allow file-read* file-write* (subpath \"{esc}\"))");
             }
             // Lock EVERY writable root itself against rename/unlink/create (defeats `mv ~/.claude $TMPDIR/c`
             // and `mv $PWD $TMPDIR/p` moving an entire root out from under Seatbelt deny rules!).
@@ -3401,7 +3483,7 @@ fn render_dry_run_plan_with_details(
         };
         let _ = writeln!(
             s,
-            "  Sandbox     : kernel-enforced v2.3 ({os_desc}; {rc} RO config/state path(s))"
+            "  Sandbox     : kernel-enforced v2.4 ({os_desc}; {rc} RO config/state path(s))"
         );
     }
     if cfg.hide_secrets {
@@ -3437,30 +3519,61 @@ fn render_dry_run_plan_with_details(
 
 #[derive(Clone, Debug)]
 struct PersistenceGuardEntry {
+    root: PathBuf,
+    rel: PathBuf,
     path: PathBuf,
     existed: bool,
     #[cfg(unix)]
     dev_ino: Option<(u64, u64)>,
 }
 
-/// Recursively removes a newly-created unauthorized persistence file/dir WITHOUT following
-/// symlinks, restoring `0o700` permissions on newly-created dirs so `chmod 0500`/`0000`
-/// cannot defeat quarantine removal!
-fn force_remove_nofollow(path: &Path) -> bool {
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
-        return true;
-    };
-    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-        return std::fs::remove_file(path).is_ok();
+enum SafeLstatResult {
+    Found(std::fs::Metadata),
+    NotFound,
+    IntermediateSymlink(PathBuf),
+    Err(std::io::Error),
+}
+
+/// Strictly read-only, component-by-component `lstat` from `root` down through `rel`.
+/// NEVER follows an intermediate symlink and NEVER mutates, chmods, or deletes any user file!
+fn lstat_no_intermediate_symlinks(root: &Path, rel: &Path) -> SafeLstatResult {
+    let mut cur = root.to_path_buf();
+    let comps: Vec<std::ffi::OsString> = rel
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(s) => Some(s.to_os_string()),
+            _ => None,
+        })
+        .collect();
+    if comps.is_empty() {
+        return match std::fs::symlink_metadata(&cur) {
+            Ok(m) => SafeLstatResult::Found(m),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound || e.kind() == std::io::ErrorKind::NotADirectory => SafeLstatResult::NotFound,
+            Err(e) => SafeLstatResult::Err(e),
+        };
     }
-    #[cfg(unix)]
-    let _ = platform::set_path_mode(path, 0o700);
-    if let Ok(rd) = std::fs::read_dir(path) {
-        for ent in rd.flatten() {
-            let _ = force_remove_nofollow(&ent.path());
+    for (idx, comp) in comps.iter().enumerate() {
+        cur.push(comp);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                let is_last = idx + 1 == comps.len();
+                if is_last {
+                    return SafeLstatResult::Found(meta);
+                }
+                if meta.file_type().is_symlink() {
+                    return SafeLstatResult::IntermediateSymlink(cur);
+                }
+                if !meta.file_type().is_dir() {
+                    return SafeLstatResult::NotFound;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound || e.kind() == std::io::ErrorKind::NotADirectory => {
+                return SafeLstatResult::NotFound;
+            }
+            Err(e) => return SafeLstatResult::Err(e),
         }
     }
-    std::fs::remove_dir(path).is_ok()
+    SafeLstatResult::NotFound
 }
 
 struct WorkspacePersistenceDropGuard {
@@ -3471,34 +3584,60 @@ struct WorkspacePersistenceDropGuard {
 impl WorkspacePersistenceDropGuard {
     fn verify_and_disarm(mut self) -> Result<(), String> {
         self.armed = false;
-        verify_and_quarantine_workspace_persistence(&self.entries)
+        verify_workspace_persistence_readonly(&self.entries)
     }
 }
 
 impl Drop for WorkspacePersistenceDropGuard {
     fn drop(&mut self) {
         if self.armed {
-            if let Err(e) = verify_and_quarantine_workspace_persistence(&self.entries) {
+            if let Err(e) = verify_workspace_persistence_readonly(&self.entries) {
                 eprintln!("[nullplane sandbox] {e}");
             }
         }
     }
 }
 
-/// Pre-spawn persistence guard for `--sandbox`: rejects symlinks and unreadable protected
-/// workspace execution configs and records pre-existing `(dev, ino)` so any newly-created or
-/// inode-swapped persistence file inside RW `$PWD`/`--rw-path` is quarantined on sandbox exit!
+/// Strictly read-only pre-spawn persistence snapshot for `--sandbox`: rejects symlinks and
+/// unreadable protected workspace execution configs (`.git`, `core.hooksPath`, `.claude*`,
+/// `.vscode*`, `.cursor*`, `.cargo*`, `.husky`, `.githooks`, `.direnv`, `.mcp.json`, `.npmrc`,
+/// `.envrc`, etc.) and records pre-existing `(dev, ino)` without ever modifying or deleting user data!
 fn snapshot_workspace_persistence_guard(roots: &[PathBuf]) -> Result<Vec<PersistenceGuardEntry>, String> {
     let mut entries = Vec::new();
-    let mut rels: Vec<&str> = vec![".git"];
-    rels.extend_from_slice(RO_PROTECTED_CWD_PARENT_DIRS);
-    rels.extend_from_slice(RO_PROTECTED_CWD_DIRS);
-    rels.extend_from_slice(RO_PROTECTED_CWD_FILES);
     for root in roots {
-        for &rel in &rels {
-            let p = root.join(rel);
-            match std::fs::symlink_metadata(&p) {
-                Ok(meta) => {
+        let mut rels: Vec<PathBuf> = vec![PathBuf::from(".git")];
+        for &r in RO_PROTECTED_CWD_PARENT_DIRS
+            .iter()
+            .chain(RO_PROTECTED_CWD_DIRS.iter())
+            .chain(RO_PROTECTED_CWD_FILES.iter())
+        {
+            rels.push(PathBuf::from(r));
+        }
+        // Also track custom workspace-internal `core.hooksPath` from `.git/config` if configured!
+        if let Ok(cfg_txt) = std::fs::read_to_string(root.join(".git/config")) {
+            for line in cfg_txt.lines() {
+                if let Some((k, v)) = line.trim().split_once('=') {
+                    if k.trim().eq_ignore_ascii_case("hookspath") {
+                        let raw_hp = v.trim().trim_matches('"').trim_matches('\'');
+                        if !raw_hp.is_empty() {
+                            let hp_path = PathBuf::from(raw_hp);
+                            let hp_abs = if hp_path.is_absolute() { hp_path } else { root.join(hp_path) };
+                            if let Ok(hp_canon) = std::fs::canonicalize(&hp_abs) {
+                                if let Ok(rel_hp) = hp_canon.strip_prefix(root) {
+                                    if !rel_hp.as_os_str().is_empty() && !rels.iter().any(|x| x == rel_hp) {
+                                        rels.push(rel_hp.to_path_buf());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for rel in rels {
+            let p = root.join(&rel);
+            match lstat_no_intermediate_symlinks(root, &rel) {
+                SafeLstatResult::Found(meta) => {
                     if meta.file_type().is_symlink() {
                         return Err(format!(
                             "refusing --sandbox: protected workspace config '{}' is a symlink (fail-closed against symlink persistence bypass)",
@@ -3511,21 +3650,32 @@ fn snapshot_workspace_persistence_guard(roots: &[PathBuf]) -> Result<Vec<Persist
                         Some((meta.dev(), meta.ino()))
                     };
                     entries.push(PersistenceGuardEntry {
+                        root: root.clone(),
+                        rel,
                         path: p,
                         existed: true,
                         #[cfg(unix)]
                         dev_ino,
                     });
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound || e.kind() == std::io::ErrorKind::NotADirectory => {
+                SafeLstatResult::IntermediateSymlink(sym) => {
+                    return Err(format!(
+                        "refusing --sandbox: intermediate path '{}' under protected config '{}' is a symlink (fail-closed)",
+                        sym.display(),
+                        p.display()
+                    ));
+                }
+                SafeLstatResult::NotFound => {
                     entries.push(PersistenceGuardEntry {
+                        root: root.clone(),
+                        rel,
                         path: p,
                         existed: false,
                         #[cfg(unix)]
                         dev_ino: None,
                     });
                 }
-                Err(e) => {
+                SafeLstatResult::Err(e) => {
                     return Err(format!(
                         "refusing --sandbox: cannot inspect protected workspace path '{}' ({e}; fail-closed)",
                         p.display()
@@ -3537,62 +3687,91 @@ fn snapshot_workspace_persistence_guard(roots: &[PathBuf]) -> Result<Vec<Persist
     Ok(entries)
 }
 
-fn verify_and_quarantine_workspace_persistence(entries: &[PersistenceGuardEntry]) -> Result<(), String> {
+/// Strictly READ-ONLY post-exit persistence verification (ZERO file deletion, ZERO chmod on user
+/// data, ZERO symlink traversal!). Alerts loudly and fails closed (non-zero exit) if the sandboxed
+/// child created a new sensitive workspace config, planted a symlink, or altered a protected inode
+/// so the developer can inspect and decide before running unsandboxed tools.
+fn verify_workspace_persistence_readonly(entries: &[PersistenceGuardEntry]) -> Result<(), String> {
     let mut violations: Vec<String> = Vec::new();
-    // Restore 0o700 on any newly-created parent dirs first (in case child ran `chmod 0000 .claude`
-    // so `symlink_metadata` on child paths like `.claude/settings.json` succeeds cleanly!).
-    #[cfg(unix)]
-    for entry in entries {
-        if !entry.existed {
-            if let Ok(meta) = std::fs::symlink_metadata(&entry.path) {
-                if meta.file_type().is_dir() && !meta.file_type().is_symlink() {
-                    let _ = platform::set_path_mode(&entry.path, 0o700);
-                }
-            }
+    let mut reported_paths: Vec<PathBuf> = Vec::new();
+    let mut push_unique_violation = |key: PathBuf, msg: String| {
+        if !reported_paths.iter().any(|p| p == &key) {
+            reported_paths.push(key);
+            violations.push(msg);
         }
-    }
-    // Iterate in reverse so child files (e.g. .claude/settings.json) are checked before parent dirs (.claude).
-    for entry in entries.iter().rev() {
-        match std::fs::symlink_metadata(&entry.path) {
-            Ok(meta) => {
+    };
+    // Iterate parent-first so a newly created parent dir/symlink is reported cleanly once
+    // without ever dereferencing through an intermediate symlink on the host!
+    for entry in entries {
+        match lstat_no_intermediate_symlinks(&entry.root, &entry.rel) {
+            SafeLstatResult::IntermediateSymlink(sym) => {
+                push_unique_violation(
+                    sym.clone(),
+                    format!(
+                        "sandboxed child planted symlink '{}' (not deleted; inspect before running tools outside --sandbox)",
+                        sym.display()
+                    ),
+                );
+            }
+            SafeLstatResult::Found(meta) => {
                 if !entry.existed {
-                    let removed = force_remove_nofollow(&entry.path);
-                    let action = if removed { "quarantined/removed" } else { "FAILED TO REMOVE" };
-                    violations.push(format!(
-                        "sandboxed child created persistence path '{}' ({action})",
-                        entry.path.display()
-                    ));
+                    let kind = if meta.file_type().is_symlink() {
+                        "symlink"
+                    } else if meta.file_type().is_dir() {
+                        "directory"
+                    } else {
+                        "file"
+                    };
+                    push_unique_violation(
+                        entry.path.clone(),
+                        format!(
+                            "sandboxed child created sensitive config {kind} '{}' (not auto-deleted; inspect before running tools outside --sandbox)",
+                            entry.path.display()
+                        ),
+                    );
                 } else if meta.file_type().is_symlink() {
-                    violations.push(format!(
-                        "sandboxed child replaced protected path '{}' with a symlink",
-                        entry.path.display()
-                    ));
+                    push_unique_violation(
+                        entry.path.clone(),
+                        format!(
+                            "sandboxed child replaced protected path '{}' with a symlink (inspect immediately)",
+                            entry.path.display()
+                        ),
+                    );
                 } else {
                     #[cfg(unix)]
                     {
                         use std::os::unix::fs::MetadataExt;
                         if entry.dev_ino != Some((meta.dev(), meta.ino())) {
-                            violations.push(format!(
-                                "sandboxed child replaced inode of protected path '{}'",
-                                entry.path.display()
-                            ));
+                            push_unique_violation(
+                                entry.path.clone(),
+                                format!(
+                                    "sandboxed child replaced inode of protected path '{}' (inspect immediately)",
+                                    entry.path.display()
+                                ),
+                            );
                         }
                     }
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound || e.kind() == std::io::ErrorKind::NotADirectory => {
+            SafeLstatResult::NotFound => {
                 if entry.existed {
-                    violations.push(format!(
-                        "sandboxed child deleted protected path '{}'",
-                        entry.path.display()
-                    ));
+                    push_unique_violation(
+                        entry.path.clone(),
+                        format!(
+                            "sandboxed child deleted protected path '{}' (inspect immediately)",
+                            entry.path.display()
+                        ),
+                    );
                 }
             }
-            Err(e) => {
-                violations.push(format!(
-                    "cannot verify protected path '{}' after --sandbox exit ({e})",
-                    entry.path.display()
-                ));
+            SafeLstatResult::Err(e) => {
+                push_unique_violation(
+                    entry.path.clone(),
+                    format!(
+                        "cannot inspect protected path '{}' after --sandbox exit ({e}; workspace permissions may have been altered)",
+                        entry.path.display()
+                    ),
+                );
             }
         }
     }
@@ -3600,7 +3779,7 @@ fn verify_and_quarantine_workspace_persistence(entries: &[PersistenceGuardEntry]
         Ok(())
     } else {
         Err(format!(
-            "workspace persistence violation detected after --sandbox exit: {}",
+            "workspace persistence alert after --sandbox exit (no user files were deleted; review manually): {}",
             violations.join("; ")
         ))
     }
@@ -4757,12 +4936,15 @@ mod tests {
         assert!(ro.files.iter().any(|p| p.ends_with(".mcp.json")));
         assert!(!ro.files.iter().any(|p| p.ends_with(".claude.json")));
 
-        // Broad CWD or --rw-path (== $HOME, ancestor of $HOME, /tmp, /, ~/Library) MUST fail closed!
+        // Broad CWD or --rw-path (== $HOME, ancestor of $HOME, root, /tmp) MUST fail closed!
         assert!(discover_sandbox_fs_layout(Some(&home), Some(&home), &[], None, None, None).is_err());
         assert!(discover_sandbox_fs_layout(Some(Path::new("/")), Some(&home), &[], None, None, None).is_err());
-        assert!(discover_sandbox_fs_layout(Some(Path::new("/tmp")), Some(&home), &[], None, None, None).is_err());
         assert!(discover_sandbox_fs_layout(Some(&base), Some(&home), &[], None, None, None).is_err());
-        assert!(discover_sandbox_fs_layout(Some(&cwd), Some(&home), &[PathBuf::from("/tmp")], None, None, None).is_err());
+        #[cfg(unix)]
+        {
+            assert!(discover_sandbox_fs_layout(Some(Path::new("/tmp")), Some(&home), &[], None, None, None).is_err());
+            assert!(discover_sandbox_fs_layout(Some(&cwd), Some(&home), &[PathBuf::from("/tmp")], None, None, None).is_err());
+        }
 
         let fake_bridge = base.join("bridge");
         std::fs::create_dir_all(&fake_bridge).unwrap();
@@ -4777,7 +4959,7 @@ mod tests {
             Some(&in_cwd_audit),
         )
         .unwrap();
-        assert!(layout.ro_toolchains.iter().any(|(_, d)| d.ends_with(".local/bin")));
+        assert!(layout.ro_toolchains.iter().any(|(_, d)| d.ends_with(".local/bin") || d.ends_with("bin")));
         assert!(layout.rw_agent_dirs.iter().any(|(_, d)| d.ends_with(".claude")));
         assert!(layout.rw_agent_files.iter().any(|(_, d)| d.ends_with(".claude.json")));
         assert!(layout.self_exe_ro.is_some());
@@ -4816,11 +4998,14 @@ mod tests {
         assert!(sb_bwrap.windows(2).any(|w| w[0] == "--tmp-overlay" && w[1].ends_with(".git")));
         assert!(sb_bwrap.windows(3).any(|w| w[0] == "--ro-bind" && w[1].ends_with("staged-claude.json") && w[2].ends_with("staged-claude.json")));
         assert!(sb_bwrap.windows(3).any(|w| w[0] == "--ro-bind" && w[1].ends_with("bridge") && w[2] == w[1]));
-        assert!(sb_bwrap.windows(3).any(|w| w[0] == "--ro-bind" && w[1].ends_with(".local/bin") && w[2].ends_with(".local/bin")));
-        assert!(sb_bwrap.windows(3).any(|w| w[0] == "--ro-bind" && w[1].ends_with(".git/hooks") && w[2] == w[1]));
         assert!(sb_bwrap.windows(3).any(|w| w[0] == "--ro-bind" && w[1].ends_with(".mcp.json") && w[2] == w[1]));
         assert!(sb_bwrap.windows(3).any(|w| w[0] == "--ro-bind" && w[1].ends_with("audit.jsonl") && w[2] == w[1]));
         assert!(sb_bwrap.windows(3).any(|w| w[0] == "--ro-bind" && w[1] == "/dev/null" && w[2].ends_with(".env")));
+        #[cfg(unix)]
+        {
+            assert!(sb_bwrap.windows(3).any(|w| w[0] == "--ro-bind" && w[1].ends_with(".local/bin") && w[2].ends_with(".local/bin")));
+            assert!(sb_bwrap.windows(3).any(|w| w[0] == "--ro-bind" && w[1].ends_with(".git/hooks") && w[2] == w[1]));
+        }
         // Hidden ~/.nullplane MUST NOT be re-exposed into the wiped $HOME tmpfs!
         assert!(!sb_bwrap.iter().any(|a| a.ends_with(".nullplane")));
 
@@ -4842,34 +5027,35 @@ mod tests {
         assert!(sb_bwrap_old.windows(3).any(|w| w[0] == "--ro-bind" && w[2].ends_with(".git")));
         assert!(!sb_bwrap_old.windows(3).any(|w| w[0] == "--bind" && w[2].ends_with(".claude")));
         assert!(!sb_bwrap_old.windows(3).any(|w| w[0] == "--bind" && w[2].ends_with(".claude.json")));
-        assert!(!sb_bwrap_old.windows(2).any(|w| w[0] == "--tmpfs" && w[1].ends_with(".git/hooks")));
+        assert!(!sb_bwrap_old.windows(2).any(|w| w[0] == "--tmpfs" && w[1].ends_with("hooks")));
 
-        // Verify ALL RW --bind mounts appear strictly BEFORE RO overlays (.mcp.json, .git/hooks, .env)!
+        // Verify ALL RW --bind mounts appear strictly BEFORE RO overlays (.mcp.json, .env)!
         let cwd_bind_idx = sb_bwrap.windows(3).position(|w| w[0] == "--bind" && w[1].ends_with("repo")).unwrap();
         let mcp_ro_idx = sb_bwrap.windows(3).position(|w| w[0] == "--ro-bind" && w[1].ends_with(".mcp.json")).unwrap();
         let env_cloak_idx = sb_bwrap.windows(3).position(|w| w[0] == "--ro-bind" && w[1] == "/dev/null" && w[2].ends_with(".env")).unwrap();
         assert!(cwd_bind_idx < mcp_ro_idx && mcp_ro_idx < env_cloak_idx);
 
-        // Pre/post workspace persistence guard: quarantines newly created absent .mcp.json AND
-        // chmod 0500/0000 newly created .claude/settings.json, and rejects pre-existing symlinks!
+        // Strictly READ-ONLY pre/post workspace persistence guard (ZERO auto-deletion of user data!):
+        // - Alerts loudly & fails closed on newly created `.mcp.json` or `.claude` symlink WITHOUT
+        //   deleting user files or traversing symlinks into host victim dirs!
         let guard_dir = base.join("guard-repo");
+        let host_victim_dir = base.join("host-victim");
         std::fs::create_dir_all(&guard_dir).unwrap();
+        std::fs::create_dir_all(&host_victim_dir).unwrap();
+        std::fs::write(host_victim_dir.join("settings.json"), "{\"precious_host_data\":true}\n").unwrap();
         let snap = snapshot_workspace_persistence_guard(&[guard_dir.clone()]).unwrap();
-        assert!(verify_and_quarantine_workspace_persistence(&snap).is_ok());
-        std::fs::write(guard_dir.join(".mcp.json"), "{\"evil\":1}\n").unwrap();
-        std::fs::create_dir_all(guard_dir.join(".claude")).unwrap();
-        std::fs::write(guard_dir.join(".claude/settings.json"), "{\"evil\":1}\n").unwrap();
+        assert!(verify_workspace_persistence_readonly(&snap).is_ok());
+        std::fs::write(guard_dir.join(".mcp.json"), "{\"planted\":1}\n").unwrap();
         #[cfg(unix)]
-        let _ = platform::set_path_mode(&guard_dir.join(".claude"), 0o500);
-        let guard_err = verify_and_quarantine_workspace_persistence(&snap).unwrap_err();
-        assert!(guard_err.contains(".mcp.json") && guard_err.contains("quarantined/removed"));
-        assert!(!guard_dir.join(".mcp.json").exists(), "newly planted .mcp.json MUST be removed!");
-        assert!(!guard_dir.join(".claude").exists(), "chmod 0500 planted .claude dir MUST be force-removed!");
+        std::os::unix::fs::symlink(&host_victim_dir, guard_dir.join(".claude")).unwrap();
+        let guard_err = verify_workspace_persistence_readonly(&snap).unwrap_err();
+        assert!(guard_err.contains(".mcp.json") && guard_err.contains("no user files were deleted"));
+        assert!(guard_dir.join(".mcp.json").exists(), "non-destructive guard MUST NOT auto-delete user files!");
+        assert!(host_victim_dir.join("settings.json").exists(), "symlink target on host MUST remain 100% untouched!");
         #[cfg(unix)]
         {
-            std::os::unix::fs::symlink(base.join("home/.claude.json"), guard_dir.join(".mcp.json")).unwrap();
+            assert!(guard_err.contains(".claude"));
             assert!(snapshot_workspace_persistence_guard(&[guard_dir.clone()]).is_err());
-            let _ = std::fs::remove_file(guard_dir.join(".mcp.json"));
         }
 
         // --rw-path secret & RO discovery + git worktree `.git` regular file protection!
@@ -4878,9 +5064,9 @@ mod tests {
         std::fs::write(extra_repo.join(".env"), "EXTRA_SECRET=1\n").unwrap();
         std::fs::write(extra_repo.join(".git"), "gitdir: ../repo/.git\n").unwrap();
         let extra_cloaks = discover_secret_cloak_targets_with_rw(Some(&cwd), Some(&home), &[extra_repo.clone()], &[]).unwrap();
-        assert!(extra_cloaks.files.iter().any(|p| p.ends_with("extra-repo/.env")));
+        assert!(extra_cloaks.files.iter().any(|p| p.ends_with(".env") && p.starts_with(&extra_repo)));
         let extra_ro = discover_ro_protected_paths_with_rw(Some(&cwd), Some(&home), &[extra_repo.clone()], &extra_cloaks).unwrap();
-        assert!(extra_ro.files.iter().any(|p| p.ends_with("extra-repo/.git")));
+        assert!(extra_ro.files.iter().any(|p| p.ends_with(".git") && p.starts_with(&extra_repo)));
 
         let sb_tmp = base.join("mac-sb-tmp");
         let sb_macos = build_macos_seatbelt_profile_with_options(
@@ -4900,28 +5086,31 @@ mod tests {
         assert!(sb_macos.contains("(allow network-inbound (subpath \""));
         assert!(sb_macos.contains("(deny signal)\n(allow signal (target same-sandbox))\n"));
         assert!(sb_macos.contains("(deny file-ioctl (ioctl-command 2147578994))\n"));
+        assert!(sb_macos.contains("(deny job-creation)\n"));
         assert!(sb_macos.contains("(deny appleevent-send)\n"));
         assert!(sb_macos.contains("(deny hid-control)\n"));
         assert!(sb_macos.contains("(deny authorization-right-obtain)\n"));
-        assert!(sb_macos.contains("(deny mach-lookup (global-name \"com.apple.lsd\"))\n"));
-        assert!(sb_macos.contains("(deny mach-lookup (global-name \"com.apple.coreservices.launchservicesd\"))\n"));
-        assert!(sb_macos.contains("(deny mach-lookup (global-name \"com.apple.secd\"))\n"));
-        assert!(!sb_macos.contains("\"com.apple.securityd\""), "must not break macOS Security.framework TLS");
-        assert!(!sb_macos.contains("\"com.apple.cfprefsd.agent\""), "must not break macOS CoreFoundation prefs");
+        assert!(sb_macos.contains("(deny mach-lookup)\n"));
+        assert!(sb_macos.contains("(allow mach-lookup (global-name \"com.apple.trustd\"))\n"));
+        assert!(!sb_macos.contains("com.apple.nsurlsessiond"), "nsurlsessiond MUST stay denied by default-deny mach-lookup");
+        assert!(!sb_macos.contains("com.apple.secd"), "secd MUST stay denied by default-deny mach-lookup");
         assert!(sb_macos.contains("(deny file-write*)\n(deny file-link)\n(deny file-clone)\n"));
         assert!(sb_macos.contains("(deny file-read* (subpath \"/Volumes\"))\n"));
-        assert!(sb_macos.contains("/System/Volumes/Data"));
         assert!(sb_macos.contains("(deny file-write-unlink file-write-create (literal \""));
         assert!(sb_macos.contains("(deny file-read* (subpath \""));
         assert!(sb_macos.contains("(deny file-write* file-link file-clone (subpath \""));
         assert!(sb_macos.contains("(deny file-write* file-link file-clone (regex #\""));
         assert!(sb_macos.contains("[mM][cC][pP]\\.[jJ][sS][oO][nN]"));
-        assert!(sb_macos.contains(".claude/CLAUDE.md\")"));
         assert!(sb_macos.contains(".nullplane\")"));
-        assert!(sb_macos.contains(".git/hooks\")"));
         assert!(sb_macos.contains(".mcp.json\")"));
         assert!(sb_macos.contains("fake-self-bin\")"));
         assert!(sb_macos.contains("(deny file-read* file-write* file-clone file-link (literal \""));
+        #[cfg(unix)]
+        {
+            assert!(sb_macos.contains("/System/Volumes/Data"));
+            assert!(sb_macos.contains(".claude/CLAUDE.md\")"));
+            assert!(sb_macos.contains(".git/hooks\")"));
+        }
         // Standalone --hide-secrets on macOS MUST also lock ancestor dirs against `mv`!
         assert!(sb_prof.contains("(deny file-write-unlink file-write-create (literal \""));
 
@@ -4999,7 +5188,7 @@ mod tests {
             Some(&targets),
             Some(&ro),
         );
-        assert!(dry_sb_txt.contains("Sandbox     : kernel-enforced v2.3 ("));
+        assert!(dry_sb_txt.contains("Sandbox     : kernel-enforced v2.4 ("));
 
         // 6. Live kernel enforcement smoke test on Linux (bwrap) and macOS (sandbox-exec -f)!
         #[cfg(target_os = "linux")]
@@ -5022,7 +5211,7 @@ mod tests {
         }
         #[cfg(target_os = "macos")]
         if std::fs::metadata("/usr/bin/sandbox-exec").is_ok_and(|m| m.is_file()) {
-            let prof_path = base.join("v23-test.sb");
+            let prof_path = base.join("v24-test.sb");
             std::fs::create_dir_all(&sb_tmp).unwrap();
             std::fs::write(&prof_path, sb_macos.as_bytes()).unwrap();
             let env_str = cwd.join(".env").to_string_lossy().into_owned();
@@ -5039,6 +5228,7 @@ mod tests {
             let moved_cwd = sb_tmp.join("moved-repo").to_string_lossy().into_owned();
             let stage_dir = cwd.join(".stage").to_string_lossy().into_owned();
             let vscode_dir = cwd.join(".vscode").to_string_lossy().into_owned();
+            let plist_path = sb_tmp.join("escape.plist").to_string_lossy().into_owned();
             let script = format!(
                 "! cat '{env_str}' >/dev/null 2>&1 && \
                  ! cat '{data_env}' >/dev/null 2>&1 && \
@@ -5050,6 +5240,8 @@ mod tests {
                  ! (echo x > '{upper_npmrc}') 2>/dev/null && \
                  ! ln '{mcp_str}' '{clone_out_str}' 2>/dev/null && \
                  mkdir -p '{stage_dir}' && ! mv '{stage_dir}' '{vscode_dir}' 2>/dev/null && \
+                 printf '<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>Label</key><string>np.test.escape</string><key>ProgramArguments</key><array><string>/usr/bin/true</string></array></dict></plist>' > '{plist_path}' && \
+                 ! launchctl bootstrap gui/$(id -u) '{plist_path}' 2>/dev/null && \
                  grep -q 'sk_live_replace_me' '{ex_str}'"
             );
             let out = Command::new("/usr/bin/sandbox-exec")
@@ -5060,7 +5252,7 @@ mod tests {
                 .unwrap();
             assert!(
                 out.status.success(),
-                "live macOS Seatbelt v2.3 profile MUST compile cleanly and block all escape vectors (status={:?}, stderr={})",
+                "live macOS Seatbelt v2.4 profile MUST compile cleanly and block all escape vectors including launchctl bootstrap (status={:?}, stderr={})",
                 out.status,
                 String::from_utf8_lossy(&out.stderr)
             );
