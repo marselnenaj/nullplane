@@ -1,6 +1,6 @@
 # Nullplane Architecture & Verification
 
-Nullplane is a single `4.0 MiB` (`4,192,528 B`) zero-dependency Rust binary (`#![forbid(unsafe_code)]`, `0` external crates in `Cargo.lock`, `0` lines of custom encryption) that sits locally on `127.0.0.1` or a `0600` Unix domain socket between AI agents and local/remote infrastructure.
+Nullplane is a single `~4.2 MiB` zero-dependency Rust binary (`#![forbid(unsafe_code)]`, `0` external crates in `Cargo.lock`, `0` lines of custom encryption) that sits locally on `127.0.0.1` or a `0600` Unix domain socket between AI agents and local/remote infrastructure — with optional OS kernel isolation (`nullplane run --sandbox` via Linux `bwrap` / macOS Seatbelt).
 
 ## High-Level Data Flow
 
@@ -24,7 +24,7 @@ Nullplane is a single `4.0 MiB` (`4,192,528 B`) zero-dependency Rust binary (`#!
 
 | Verification Layer | Ground Truth | Command |
 | :--- | :--- | :--- |
-| Automated Rust Tests | **348 passed** (`328` lib unit + `4` FIPS 180-4 / PROXYv2 offload / PQ-SNI conformance + `16` live 7-protocol TCP/stdio torture suites) | `cargo test --offline -j 4` |
+| Automated Rust Tests | **356 passed** (`335` lib unit + `4` FIPS 180-4 / PROXYv2 offload / PQ-SNI conformance + `16` live 7-protocol TCP/stdio torture suites + live Linux `bwrap` kernel escape suite [`tests/sandbox_linux.rs`](../tests/sandbox_linux.rs) + live Apple Silicon macOS Seatbelt escape test in CI) | `cargo test --offline -j 4` |
 | Bounded Formal Proofs | **7 Kani bounded proofs** covering HTTP/1.1 smuggling (`5`), HTTPS TLS `ClientHello` SNI (`1`) & PROXYv2 `--tls-offload` (`1`) in [`src/proofs.rs`](../src/proofs.rs) | `cargo kani` |
 | Deterministic Fuzzing | **18,000+ fuzzed inputs/run** in [`src/fuzz_tests.rs`](../src/fuzz_tests.rs) | `cargo test --release --offline fuzz` |
 | Tier-1 In-Process Corpus Benchmark | **0.15 - 70.72 µs P50** (4-payload heterogeneous 128 B-4 KiB corpus, `N=10,000` each) | `cargo test --release --offline --lib bench_protocol_latency -- --ignored --nocapture` |
