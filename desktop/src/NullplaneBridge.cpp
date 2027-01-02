@@ -31,7 +31,7 @@
 #endif
 
 #ifndef NULLPLANE_DESKTOP_VERSION
-#define NULLPLANE_DESKTOP_VERSION "0.9.0"
+#define NULLPLANE_DESKTOP_VERSION "0.9.1"
 #endif
 
 namespace {

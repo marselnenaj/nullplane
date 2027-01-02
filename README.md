@@ -34,8 +34,8 @@ Prompts can be jailbroken, and MCP-only wrappers go blind the moment a coding ag
 
 ## Install & 2-Second Offline Demo
 
-- **Windows Desktop + CLI:** Download `Nullplane-Setup-0.9.0-x64.exe` from [GitHub Releases](https://github.com/marselnenaj/nullplane/releases/latest) (per-user installer, no admin UAC)
-- **macOS Desktop + CLI (Apple Silicon):** Download `Nullplane-0.9.0-arm64.dmg` from [GitHub Releases](https://github.com/marselnenaj/nullplane/releases/latest)
+- **Windows Desktop + CLI:** Download `Nullplane-Setup-0.9.1-x64.exe` from [GitHub Releases](https://github.com/marselnenaj/nullplane/releases/latest) (per-user installer, no admin UAC)
+- **macOS Desktop + CLI (Apple Silicon):** Download `Nullplane-0.9.1-arm64.dmg` from [GitHub Releases](https://github.com/marselnenaj/nullplane/releases/latest)
 
 ```sh
 # macOS & Linux CLI (SHA-256 verified)
@@ -70,7 +70,7 @@ Wraps Claude Code, Codex CLI, OpenClaw, or Gemini CLI with automatic HTTPS TLS-S
 
 ```sh
 nullplane run -- claude
-nullplane run --sandbox -- claude        # kernel-enforced netns/Seatbelt + PID isolation + RO ~/.nullplane + .env/~/.ssh cloaking
+nullplane run --sandbox -- claude        # kernel-enforced Linux bwrap / macOS Seatbelt + ephemeral overlays + 56 blocked AI telemetry hosts + zero-data-loss guard
 nullplane run --hide-secrets -- claude   # OS-cloaks .env/.env.* & ~/.ssh/~/.aws (keeps .env.example readable)
 nullplane run --preset strict --allow-host api.stripe.com -- claude
 ```
@@ -99,7 +99,7 @@ nullplane allow host api.stripe.com
 
 ```yaml
 - name: Scan MCP & AI Agent Configs
-  uses: marselnenaj/nullplane@v0.9.0
+  uses: marselnenaj/nullplane@v0.9.1
   with:
     path: '.'
     fail-on: 'high'
@@ -141,7 +141,7 @@ Measured locally on Linux x86_64 (`--release`, `0` external crates, `#![forbid(u
 | **Google A2A** | `a2a-proxy` | Agent Card SHA-256 TOFU, outbound/B64 SSRF & DLP, CaMeL context | `17.34 µs` | `166.4 µs` *(new TCP)* | `5,451/s` |
 | **HTTPS / TLS-SNI** | `egress` | 1.9 KB PQ ClientHello SNI match, ECH block, resolve-once pinned-IP SSRF | `0.15 µs` | `103.0 µs` *(new TCP+PQ)* | `8,508/s` |
 
-Verified locally (`v0.9.0`): **348 Rust tests** (`328` unit + `4` FIPS 180-4 / PROXYv2 offload / PQ-SNI conformance + `16` live 7-protocol TCP/stdio torture suites), **10 npm** wrapper tests, **7 Kani bounded proofs** (HTTP/1.1 smuggling, TLS `ClientHello` SNI & PROXYv2 in [`src/proofs.rs`](src/proofs.rs)), **18,000+ fuzzed inputs/run**, and **5,928+ PostgreSQL 16 soak queries (`0 FP`)**.
+Verified locally (`v0.9.1`): **353+ Rust tests** (`333` unit + `4` FIPS 180-4 / PROXYv2 offload / PQ-SNI conformance + `16` live 7-protocol TCP/stdio torture suites + `23` live Linux kernel escape vectors + live Apple Silicon Seatbelt test), **10 npm** wrapper tests, **7 Kani bounded proofs** (HTTP/1.1 smuggling, TLS `ClientHello` SNI & PROXYv2 in [`src/proofs.rs`](src/proofs.rs)), **18,000+ fuzzed inputs/run**, and **5,928+ PostgreSQL 16 soak queries (`0 FP`)**.
 
 ```sh
 # Reproduce Tier-1 (in-process 4-payload corpus) and Tier-2 (live 127.0.0.1 TCP direct vs proxy)

@@ -1,7 +1,7 @@
 class Nullplane < Formula
   desc "Local Agent Egress Firewall for AI agents across 7 protocols"
   homepage "https://nullplane.dev"
-  version "0.9.0"
+  version "0.9.1"
   license "Apache-2.0"
 
   # Populate each sha256 digest from the canonical release SHA256SUMS asset before publishing.

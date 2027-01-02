@@ -20,7 +20,7 @@ spec:
         seccompProfile: { type: RuntimeDefault }
       containers:
         - name: nullplane-egress
-          image: ghcr.io/marselnenaj/nullplane:v0.9.0
+          image: ghcr.io/marselnenaj/nullplane:v0.9.1
           args:
             - "egress"
             - "--listen"

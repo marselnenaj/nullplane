@@ -12,14 +12,14 @@ the install directory to the User PATH without duplicates, and cleans up tempora
 irm https://nullplane.dev/install.ps1 | iex
 
 .EXAMPLE
-pwsh deploy/install.ps1 -Version v0.9.0 -DryRun
+pwsh deploy/install.ps1 -Version v0.9.1 -DryRun
 
 .EXAMPLE
-pwsh deploy/install.ps1 -Version v0.9.0 -Prefix "$env:LOCALAPPDATA\Nullplane\bin"
+pwsh deploy/install.ps1 -Version v0.9.1 -Prefix "$env:LOCALAPPDATA\Nullplane\bin"
 #>
 [CmdletBinding()]
 param(
-    [string]$Version = $(if ($env:NULLPLANE_VERSION) { $env:NULLPLANE_VERSION } else { "v0.9.0" }),
+    [string]$Version = $(if ($env:NULLPLANE_VERSION) { $env:NULLPLANE_VERSION } else { "v0.9.1" }),
     [string]$Prefix = $(if ($env:NULLPLANE_PREFIX) { $env:NULLPLANE_PREFIX } else { "" }),
     [switch]$DryRun,
     [switch]$NoModifyPath

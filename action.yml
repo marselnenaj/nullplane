@@ -15,9 +15,9 @@ inputs:
     required: false
     default: 'high'
   version:
-    description: 'Nullplane release tag to download (e.g. v0.9.0).'
+    description: 'Nullplane release tag to download (e.g. v0.9.1).'
     required: false
-    default: 'v0.9.0'
+    default: 'v0.9.1'
   html-report:
     description: 'Optional path to write a self-contained zero-XSS HTML executive report.'
     required: false

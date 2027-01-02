@@ -1,16 +1,16 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
 
 PackageIdentifier: MarselNenaj.Nullplane
-PackageVersion: 0.9.0
+PackageVersion: 0.9.1
 InstallerLocale: en-US
 # Standalone .exe uses InstallerType: portable (NestedInstallerType: portable applies only to InstallerType: zip).
 InstallerType: portable
 Commands:
   - nullplane
-ReleaseDate: 2026-12-30
+ReleaseDate: 2027-01-02
 Installers:
   - Architecture: x64
-    InstallerUrl: https://github.com/marselnenaj/nullplane/releases/download/v0.9.0/nullplane-windows-x86_64.exe
+    InstallerUrl: https://github.com/marselnenaj/nullplane/releases/download/v0.9.1/nullplane-windows-x86_64.exe
     # Populate from the canonical release SHA256SUMS asset before submitting to winget-pkgs.
     InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000
 ManifestType: installer

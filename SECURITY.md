@@ -60,14 +60,14 @@ For confirmed severe vulnerabilities affecting released Nullplane binaries, main
 
 ## 4. Cryptography & Production TLS Notice
 
-- **Zero Custom Encryption Boundary:** Nullplane `v0.9.0` contains **zero lines of custom encryption, TLS, AEAD, or asymmetric cryptography**. Its only cryptographic primitives are keyless NIST FIPS 180-4 `SHA-256` and `SHA-512` (`src/hash.rs`) used for tamper-evident audit chains, MCP/A2A schema pinning, and SBOM hashing. All external TLS 1.3, mTLS, and FIPS 140-3 transport termination is delegated to battle-tested, independently audited terminators (Envoy, Caddy, Nginx, HAProxy) via `--tls-offload` (PROXY Protocol v2 over a `0600` Unix domain socket) or OS-level WireGuard/loopback isolation. Removed built-in TLS/keygen CLI flags fail closed with explicit offload guidance.
+- **Zero Custom Encryption Boundary:** Nullplane `v0.9.1` contains **zero lines of custom encryption, TLS, AEAD, or asymmetric cryptography**. Its only cryptographic primitives are keyless NIST FIPS 180-4 `SHA-256` and `SHA-512` (`src/hash.rs`) used for tamper-evident audit chains, MCP/A2A schema pinning, and SBOM hashing. All external TLS 1.3, mTLS, and FIPS 140-3 transport termination is delegated to battle-tested, independently audited terminators (Envoy, Caddy, Nginx, HAProxy) via `--tls-offload` (PROXY Protocol v2 over a `0600` Unix domain socket) or OS-level WireGuard/loopback isolation. Removed built-in TLS/keygen CLI flags fail closed with explicit offload guidance.
 - **No Warranty:** Nullplane is provided "AS IS" without warranty under [`LICENSE`](LICENSE) (`Apache-2.0`, Sections 7-8).
 
 ---
 
 ## 5. Open-Source Distribution Scope & Supply-Chain Artifacts
 
-Nullplane `v0.9.0` is distributed strictly as free, non-commercial open-source software under [`LICENSE`](LICENSE) (`Apache-2.0`), outside commercial activity (EU Cyber Resilience Act Recital 18 / Article 2(1) non-commercial open-source scope). Every tagged release includes reproducible CycloneDX 1.6 and SPDX 2.3 SBOMs (`nullplane sbom`), canonical `SHA256SUMS`, and Sigstore / GitHub Actions build provenance attestations (`gh attestation verify`).
+Nullplane `v0.9.1` is distributed strictly as free, non-commercial open-source software under [`LICENSE`](LICENSE) (`Apache-2.0`), outside commercial activity (EU Cyber Resilience Act Recital 18 / Article 2(1) non-commercial open-source scope). Every tagged release includes reproducible CycloneDX 1.6 and SPDX 2.3 SBOMs (`nullplane sbom`), canonical `SHA256SUMS`, and Sigstore / GitHub Actions build provenance attestations (`gh attestation verify`).
 
 ---
 

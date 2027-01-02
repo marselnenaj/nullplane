@@ -1,6 +1,6 @@
 {
   "name": "nullplane",
-  "version": "0.9.0",
+  "version": "0.9.1",
   "description": "Zero-dependency npx launcher for Nullplane, the local Agent Egress Firewall for AI agents.",
   "license": "Apache-2.0",
   "type": "module",

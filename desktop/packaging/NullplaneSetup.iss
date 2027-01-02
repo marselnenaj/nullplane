@@ -3,7 +3,7 @@
 ; Per-user install by default (no UAC admin elevation required).
 
 #ifndef AppVersion
-  #define AppVersion "0.9.0"
+  #define AppVersion "0.9.1"
 #endif
 #ifndef StageDir
   #define StageDir "stage-win64"
