@@ -49,6 +49,7 @@
 //! - `tool_arg_allow_domains = <domain1,domain2,...>` (repeatable declarative lowercase DNS suffix allowlist for MCP/A2A tool URLs)
 //! - `monotonic_narrow_on_untrusted = true|false` (Progent/FIDES monotonic privilege narrowing upon untrusted origin ingestion)
 //! - `egress_allow_domains = <d1,d2,...>` (repeatable lowercase DNS suffix allowlist for `nullplane egress`)
+//! - `egress_deny_domains = <d1,d2,...>` (repeatable lowercase DNS suffix denylist for `nullplane egress`, overrides allowlist)
 //! - `egress_allow_ports = <443,80,...>` (strict 1..=65535 destination port allowlist, max 32 ports, for `nullplane egress`)
 //! - `egress_require_tls = true|false` (require TLS ClientHello on `CONNECT` in `nullplane egress`)
 //! - `egress_block_ech = true|false` (block TLS 1.3 ECH / legacy ESNI extensions in `nullplane egress`, default `true`)
@@ -282,6 +283,7 @@ pub struct SovereignPolicy {
     pub tool_arg_allow_domains: Vec<String>,
     pub monotonic_narrow_on_untrusted: bool,
     pub egress_allow_domains: Vec<String>,
+    pub egress_deny_domains: Vec<String>,
     pub egress_allow_ports: Vec<u16>,
     pub egress_require_tls: Option<bool>,
     pub egress_block_ech: Option<bool>,
@@ -386,6 +388,7 @@ impl SovereignPolicy {
         let mut monotonic_narrow_on_untrusted = false;
         let mut monotonic_narrow_seen = false;
         let mut egress_allow_domains: Vec<String> = Vec::new();
+        let mut egress_deny_domains: Vec<String> = Vec::new();
         let mut egress_allow_ports: Vec<u16> = Vec::new();
         let mut egress_allow_ports_total: usize = 0;
         let mut egress_require_tls: Option<bool> = None;
@@ -1186,6 +1189,19 @@ impl SovereignPolicy {
                         bump(1)?;
                     }
                 }
+                "egress_deny_domains" | "egress_deny_hosts" => {
+                    for part in val.split(',').map(str::trim) {
+                        if !is_valid_policy_domain_suffix(part) {
+                            return Err(format!(
+                                "policy line {line_no}: invalid {key} entry '{part}' (expected lowercase DNS hostname suffix without wildcards, schemes, or ports)"
+                            ));
+                        }
+                        if !egress_deny_domains.iter().any(|existing| existing == part) {
+                            egress_deny_domains.push(part.to_string());
+                        }
+                        bump(1)?;
+                    }
+                }
                 "egress_allow_ports" => {
                     for part in val.split(',').map(str::trim) {
                         if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
@@ -1336,6 +1352,7 @@ impl SovereignPolicy {
             tool_arg_allow_domains,
             monotonic_narrow_on_untrusted,
             egress_allow_domains,
+            egress_deny_domains,
             egress_allow_ports,
             egress_require_tls,
             egress_block_ech,

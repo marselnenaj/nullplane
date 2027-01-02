@@ -376,6 +376,13 @@ impl EgressRuntimeState {
                 deny_domains.push(norm);
             }
         }
+        if let Some(ref pol) = policy {
+            for d in &pol.egress_deny_domains {
+                if !deny_domains.iter().any(|existing| existing == d) {
+                    deny_domains.push(d.clone());
+                }
+            }
+        }
 
         // Effective ports: if CLI didn't pass `--allow-ports` and policy sets `egress_allow_ports`,
         // use policy ports; if both set, merge (dedup, capped at 32); else use CLI/default ports.
@@ -1956,17 +1963,27 @@ fn evaluate_and_resolve_target(
 
     // 2a. Explicit domain denylist check (always takes precedence over allow_domains,
     //     e.g. blocking telemetry subdomains like `ab.chatgpt.com` or `s-cdn.anthropic.com`
-    //     even when a parent domain is allowed).
-    if !st.deny_domains.is_empty()
-        && target.ip_literal.is_none()
-        && domain_matches_allowlist(&target.host_norm, &st.deny_domains)
-    {
-        first_violation.get_or_insert(TargetBlock {
-            category: BlockCategory::Domain,
-            threat: "egress_domain_denied",
-            detail: format!("destination domain '{}' is blocked by deny_domains", target.host_norm),
-            severity: 9,
-        });
+    //     even when a parent domain is allowed). Reject raw IP literals when deny_domains is
+    //     active so clients cannot bypass domain denylists by dialing raw public IPs directly.
+    if !st.deny_domains.is_empty() {
+        if target.ip_literal.is_some() {
+            first_violation.get_or_insert(TargetBlock {
+                category: BlockCategory::Domain,
+                threat: "egress_ip_literal_not_allowed",
+                detail: format!(
+                    "raw IP target '{}' rejected while deny_domains is active",
+                    target.host_norm
+                ),
+                severity: 9,
+            });
+        } else if domain_matches_allowlist(&target.host_norm, &st.deny_domains) {
+            first_violation.get_or_insert(TargetBlock {
+                category: BlockCategory::Domain,
+                threat: "egress_domain_denied",
+                detail: format!("destination domain '{}' is blocked by deny_domains", target.host_norm),
+                severity: 9,
+            });
+        }
     }
 
     // 2b. Domain allowlist check (rejects raw IP literals when allow_domains is active!).
@@ -2449,7 +2466,8 @@ fn handle_connect_tunnel(
                                     ),
                                 )),
                                 Some(ref sni)
-                                    if !st.deny_domains.is_empty()
+                                    if !shadow_flagged
+                                        && !st.deny_domains.is_empty()
                                         && domain_matches_allowlist(sni, &st.deny_domains) =>
                                 {
                                     Err((
@@ -2458,7 +2476,8 @@ fn handle_connect_tunnel(
                                     ))
                                 }
                                 Some(ref sni)
-                                    if !st.allow_domains.is_empty()
+                                    if !shadow_flagged
+                                        && !st.allow_domains.is_empty()
                                         && !domain_matches_allowlist(sni, &st.allow_domains) =>
                                 {
                                     Err((
@@ -5976,5 +5995,32 @@ mod tests {
         }
         let snap = st.stats_snapshot();
         assert!(snap.connect_blocked >= 3 && snap.http_blocked >= 3 && snap.domain_blocked >= 6);
+
+        // Raw IP literals MUST also fail closed when deny_domains is active (even with empty allow_domains!)
+        let l_ip = TcpListener::bind("127.0.0.1:0").unwrap();
+        let pa_ip = l_ip.local_addr().unwrap();
+        let st_ip = Arc::new(
+            EgressRuntimeState::new(EgressConfig {
+                listen: pa_ip.to_string(),
+                deny_domains: vec!["play.googleapis.com".into()],
+                timeout_secs: 5,
+                ..EgressConfig::default()
+            })
+            .unwrap(),
+        );
+        let st_ip_bg = Arc::clone(&st_ip);
+        thread::spawn(move || {
+            let _ = run_egress_proxy_with_listener(l_ip, st_ip_bg);
+        });
+        let mut s = TcpStream::connect(pa_ip).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        s.write_all(b"CONNECT 93.184.216.34:443 HTTP/1.1\r\nHost: 93.184.216.34:443\r\n\r\n")
+            .unwrap();
+        let mut resp_ip = String::new();
+        let _ = s.read_to_string(&mut resp_ip);
+        assert!(
+            resp_ip.starts_with("HTTP/1.1 403"),
+            "raw IP MUST NOT bypass deny_domains, got: {resp_ip:?}"
+        );
     }
 }
