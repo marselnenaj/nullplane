@@ -3049,7 +3049,15 @@ pub fn build_macos_seatbelt_profile_with_options(
             }
             if let Some(ref h) = lay.home {
                 for &rel in RO_PROTECTED_HOME_DIRS.iter().chain(RO_PROTECTED_HOME_FILES.iter()) {
-                    collect_ancestors(&h.join(rel), &writable_roots, &mut unlink_locked_ancestors);
+                    let p = h.join(rel);
+                    collect_ancestors(&p, &writable_roots, &mut unlink_locked_ancestors);
+                    for (src, dest) in &lay.rw_agent_dirs {
+                        if src != dest {
+                            if let Ok(sub) = p.strip_prefix(dest) {
+                                collect_ancestors(&src.join(sub), &writable_roots, &mut unlink_locked_ancestors);
+                            }
+                        }
+                    }
                 }
             }
             if let Some(ref al) = lay.audit_log_ro {
@@ -5155,6 +5163,25 @@ mod tests {
             assert!(sb_macos.contains("/System/Volumes/Data"));
             assert!(sb_macos.contains(".claude/CLAUDE.md\")"));
             assert!(sb_macos.contains(".git/hooks\")"));
+            // Verify symlinked `~/.gemini -> dotfiles/gemini` locks intermediate `antigravity-cli`
+            // on BOTH `dest` and `src` even when absent!
+            let mut sym_layout = layout.clone();
+            let dotfiles_gemini = base.join("dotfiles-gemini");
+            sym_layout.rw_agent_dirs.push((dotfiles_gemini.clone(), home.join(".gemini")));
+            let sym_macos = build_macos_seatbelt_profile_with_options(
+                &targets,
+                &ro,
+                Some(&sym_layout),
+                Some(&sb_tmp),
+                true,
+                &[41234],
+            )
+            .unwrap();
+            let expected_anc = dotfiles_gemini.join("antigravity-cli");
+            assert!(
+                sym_macos.contains(&format!("(deny file-write-unlink file-write-create (literal \"{}\"))", expected_anc.display())),
+                "symlinked ~/.gemini src MUST lock intermediate antigravity-cli ancestor!"
+            );
         }
         // Standalone --hide-secrets on macOS MUST also lock ancestor dirs against `mv`!
         assert!(sb_prof.contains("(deny file-write-unlink file-write-create (literal \""));
