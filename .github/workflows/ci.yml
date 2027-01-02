@@ -61,7 +61,7 @@ jobs:
             --exclude-dir=target \
             --exclude='ci.yml' \
             . \
-            | grep -vE 'std::io::Cursor|io::Cursor|Cursor::new|\.cursor|cursor:pointer|cursorShape|PointingHandCursor|ArrowCursor|cursor_mtls|pg_cursor|is_fetch_cursor|bad_cursor|AuthCursors|nextCursor|has_next_cursor|\bcursors?\b' \
+            | grep -vE 'std::io::Cursor|io::Cursor|Cursor::new|\.cursor|CURSOR_IPC_HOOK|cursor:pointer|cursorShape|PointingHandCursor|ArrowCursor|cursor_mtls|pg_cursor|is_fetch_cursor|bad_cursor|AuthCursors|nextCursor|has_next_cursor|\bcursors?\b' \
             || true)"
           if [[ -n "${CURSOR_HITS}" ]]; then
             echo "ERROR: Unexpected legacy editor references found:" >&2

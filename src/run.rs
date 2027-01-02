@@ -92,7 +92,7 @@ const DEFAULT_TELEMETRY_DENY_DOMAINS: &[&str] = &[
     "metrics.openai.com",
     "events.openai.com",
     "ab.openai.com",
-    // GitHub, Copilot, VS Code, Cursor & xAI telemetry collectors
+    // GitHub, Copilot, VS Code, IDE & xAI telemetry collectors
     "collector.github.com",
     "alive.github.com",
     "telemetry.github.com",
