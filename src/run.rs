@@ -186,6 +186,8 @@ const RO_PROTECTED_CWD_DIRS: &[&str] = &[
 /// (prevents parent-directory `mv .vscode .vscode.old` bypasses of descendant RO bind mounts).
 const RO_PROTECTED_CWD_PARENT_DIRS: &[&str] = &[
     ".claude",
+    ".codex",
+    ".gemini",
     ".vscode",
     ".cursor",
     ".cargo",
@@ -227,16 +229,27 @@ const RO_PROTECTED_HOME_DIRS: &[&str] = &[
     ".claude/agents",
     ".claude/plugins",
     ".claude/skills",
+    ".claude/rules",
     ".codex/skills",
+    ".codex/hooks",
+    ".codex/rules",
     ".gemini/config",
     ".gemini/antigravity",
+    ".gemini/extensions",
+    ".gemini/hooks",
+    ".gemini/commands",
+    ".gemini/skills",
+    ".gemini/policies",
 ];
 const RO_PROTECTED_HOME_FILES: &[&str] = &[
     ".claude/settings.json",
     ".claude/settings.local.json",
     ".claude/CLAUDE.md",
+    ".claude/CLAUDE.local.md",
     ".codex/config.toml",
     ".codex/AGENTS.md",
+    ".codex/AGENTS.override.md",
+    ".codex/hooks.json",
     ".openclaw/openclaw.json",
     ".config/openclaw/config.json",
     ".gemini/settings.json",
@@ -332,6 +345,8 @@ const SANDBOX_SCRUB_ENV_VARS: &[&str] = &[
 /// Linux `--sandbox` so even dynamically-created host Unix sockets cannot bridge to host daemons.
 const SANDBOX_MASKED_AGENT_IPC_DIRS: &[&str] = &[
     ".codex/ipc",
+    ".codex/app-server-control",
+    ".codex/app-server-daemon",
     ".claude/ipc",
     ".openclaw/ipc",
 ];
@@ -1976,7 +1991,9 @@ fn walk_host_unix_sockets_bfs(
                 push_unique_path(out, next_dest);
             } else if ft.is_symlink() {
                 if std::fs::metadata(&next_src).is_ok_and(|m| m.file_type().is_socket()) {
-                    push_unique_path(out, next_dest);
+                    if let Ok(canon) = std::fs::canonicalize(&next_src) {
+                        push_unique_path(out, canon);
+                    }
                 }
             } else if ft.is_dir() && depth < MAX_DEPTH {
                 queue.push_back((next_src, next_dest, depth + 1));
@@ -2602,8 +2619,16 @@ pub fn build_bwrap_sandbox_v2_args(
         .map(|f| remap_symlinked_dest(f))
         .filter(|dest| path_is_mounted(dest))
         .collect();
-    // Also cloak any host Unix domain sockets discovered inside mounted agent dirs (e.g. ~/.codex/ipc/ipc.sock)!
-    remapped_cloak_files.extend(layout.host_unix_sockets.iter().cloned());
+    // Also cloak any host Unix domain sockets discovered inside mounted agent/toolchain dirs
+    // (mapped & filtered through path_is_mounted so symlink targets under already-wiped /tmp or
+    // /run never trigger ENOENT!).
+    remapped_cloak_files.extend(
+        layout
+            .host_unix_sockets
+            .iter()
+            .map(|s| remap_symlinked_dest(s))
+            .filter(|dest| path_is_mounted(dest)),
+    );
     remapped_cloak_files.sort();
     remapped_cloak_files.dedup();
     let mut emitted_cloak_files: Vec<PathBuf> = Vec::new();
@@ -2783,6 +2808,8 @@ pub fn build_macos_seatbelt_profile_with_options(
         prof.push_str("(deny job-creation)\n");
         prof.push_str("(deny appleevent-send)\n");
         prof.push_str("(deny user-preference-write)\n");
+        prof.push_str("(deny user-preference-read)\n");
+        prof.push_str("(allow user-preference-read (preference-domain \"kCFPreferencesAnyApplication\") (preference-domain \".GlobalPreferences\") (preference-domain \"com.apple.security\") (preference-domain \"com.apple.SystemConfiguration\"))\n");
         prof.push_str("(deny distributed-notification-post)\n");
         prof.push_str("(deny lsopen)\n");
         prof.push_str("(deny mach-register)\n");
@@ -2802,17 +2829,14 @@ pub fn build_macos_seatbelt_profile_with_options(
             "com.apple.securityd.xpc",
             "com.apple.trustd",
             "com.apple.trustd.agent",
-            "com.apple.ocspd",
             "com.apple.cfprefsd.daemon",
             "com.apple.cfprefsd.agent",
-            "com.apple.CoreServices.coreservicesd",
             "com.apple.FSEvents",
             "com.apple.bsd.dirhelper",
             "com.apple.logd",
             "com.apple.diagnosticd",
             "com.apple.SystemConfiguration.configd",
             "com.apple.SystemConfiguration.DNSConfiguration",
-            "com.apple.DiskArbitration.diskarbitrationd",
             "com.apple.fonts",
         ] {
             let _ = writeln!(prof, "(allow mach-lookup (global-name \"{svc}\"))");
@@ -5091,7 +5115,9 @@ mod tests {
         assert!(sb_macos.contains("(deny hid-control)\n"));
         assert!(sb_macos.contains("(deny authorization-right-obtain)\n"));
         assert!(sb_macos.contains("(deny mach-lookup)\n"));
+        assert!(sb_macos.contains("(deny user-preference-read)\n"));
         assert!(sb_macos.contains("(allow mach-lookup (global-name \"com.apple.trustd\"))\n"));
+        assert!(!sb_macos.contains("com.apple.ocspd"), "legacy ocspd HTTP fetcher MUST stay denied");
         assert!(!sb_macos.contains("com.apple.nsurlsessiond"), "nsurlsessiond MUST stay denied by default-deny mach-lookup");
         assert!(!sb_macos.contains("com.apple.secd"), "secd MUST stay denied by default-deny mach-lookup");
         assert!(sb_macos.contains("(deny file-write*)\n(deny file-link)\n(deny file-clone)\n"));
