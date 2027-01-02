@@ -1,4 +1,4 @@
-# Nullplane - Executable Feature Map (`v0.9.1`)
+# Nullplane - Executable Feature Map (`v0.9.2`)
 
 Single concise map of every protocol, CLI surface, security invariant, and its exact verification command.
 
@@ -6,8 +6,8 @@ Single concise map of every protocol, CLI surface, security invariant, and its e
 - **Zero External Crates:** `0` third-party sources in [Cargo.lock](Cargo.lock) (`grep -Eq '^[[:space:]]*source[[:space:]]*=' Cargo.lock` must exit `1`).
 - **100% Safe Rust:** `#![forbid(unsafe_code)]` across every module (`bash scripts/check-licenses.sh`).
 - **Zero Hand-Rolled Encryption / TLS:** Zero custom encryption, TLS, AEAD, or asymmetric crypto inside the binary — strictly keyless NIST FIPS 180-4 `SHA-256`/`SHA-512` ([src/hash.rs](src/hash.rs)) and loopback/WireGuard or external audited TLS termination via `--tls-offload` PROXYv2 ([src/transport.rs](src/transport.rs)).
-- **Deterministic Offline Build & Crate Gate:** `< 1.5 MiB` (`1,572,864` B) `.crate` tarball (`1,149.9 KiB` / `1,177,487` B via `cargo package --offline --locked -j 4`), `4.0 MiB` (`4,192,528` B) release binary.
-- **Dual Debug + Release O(N) Enforcement:** `cargo test --offline -j 4 && cargo test --release --offline -j 4` (**`348/348`** automated Rust tests: `328` lib unit + `4` FIPS 180-4 / PROXYv2 offload / PQ-SNI conformance + `16` live 7-protocol TCP/stdio torture suites; plus `10` npm wrapper tests and `2` ignored release benchmarks).
+- **Deterministic Offline Build & Crate Gate:** `< 1.5 MiB` (`1,572,864` B) `.crate` tarball via `cargo package --offline --locked -j 4`, `~4.2 MiB` pure safe Rust stdlib release binary.
+- **Dual Debug + Release O(N) Enforcement:** `cargo test --offline -j 4 && cargo test --release --offline -j 4` (**`356`** automated Rust tests: `335` lib unit + `4` FIPS 180-4 / PROXYv2 offload / PQ-SNI conformance + `16` live 7-protocol TCP/stdio torture suites + `1` live Linux `bwrap` kernel escape suite [tests/sandbox_linux.rs](tests/sandbox_linux.rs); plus live Apple Silicon macOS Seatbelt test, `10` npm wrapper tests, and `2` ignored release benchmarks).
 
 ## 7 Protected Protocols & Subcommands
 
@@ -26,7 +26,7 @@ Single concise map of every protocol, CLI surface, security invariant, and its e
 | Feature | Command / File | Done-Check |
 | :--- | :--- | :--- |
 | **Built-In Live 4-Protocol Attack Demo** | `nullplane demo [--json]` ([src/demo.rs](src/demo.rs)) | `./target/release/nullplane demo --json` |
-| **Safe YOLO Agent Wrapper** | `nullplane run` ([src/run.rs](src/run.rs)) | `cargo test --offline -j 4 run::tests` |
+| **Safe YOLO Agent Wrapper & Kernel Sandbox (`--sandbox`)** | `nullplane run` ([src/run.rs](src/run.rs), [tests/sandbox_linux.rs](tests/sandbox_linux.rs)) | `cargo test --offline -j 4 run::tests && cargo test --offline -j 4 --test sandbox_linux` |
 | **MCP Config Generator (incl. VS Code JSONC)** | `nullplane init` ([src/mcp_wrap.rs](src/mcp_wrap.rs)) | `cargo test --offline -j 4 test_r3b_plus_init` |
 | **Safe In-Place MCP Config Protector (`--all`, `--exclude`, `shadow`)** | `nullplane protect`, `nullplane unprotect` ([src/mcp_wrap.rs](src/mcp_wrap.rs), [src/console.rs](src/console.rs)) | `cargo test --offline -j 4 protect` |
 | **Safe False-Positive Policy Exception Helper (`0600` `.bak` + atomic)** | `nullplane allow <host\|tool\|pg-table\|redis-prefix>` ([src/policy_file.rs](src/policy_file.rs)) | `cargo test --offline -j 4 allow` |

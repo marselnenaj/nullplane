@@ -24,7 +24,7 @@
 
 ---
 
-Prompts can be jailbroken, and MCP-only wrappers go blind the moment a coding agent opens bash and runs `psql`, `mysql`, `redis-cli`, or `curl` directly. Nullplane runs locally on `127.0.0.1` as a single `4.0 MiB` Rust stdlib binary with zero custom encryption and blocks unauthorized tool calls, SQL/Redis abuse, leaked credentials, and HTTPS domain fronting before bytes leave localhost.
+Prompts can be jailbroken, and MCP-only wrappers go blind the moment a coding agent opens bash and runs `psql`, `mysql`, `redis-cli`, or `curl` directly. Nullplane runs locally on `127.0.0.1` as a single `4.2 MiB` Rust stdlib binary with zero custom encryption and blocks unauthorized tool calls, SQL/Redis abuse, leaked credentials, and HTTPS domain fronting before bytes leave localhost.
 
 <div align="center">
   <img src="docs/assets/readme-architecture.png" alt="Nullplane local architecture across 7 protocols" width="100%">
@@ -34,8 +34,8 @@ Prompts can be jailbroken, and MCP-only wrappers go blind the moment a coding ag
 
 ## Install & 2-Second Offline Demo
 
-- **Windows Desktop + CLI:** Download `Nullplane-Setup-0.9.1-x64.exe` from [GitHub Releases](https://github.com/marselnenaj/nullplane/releases/latest) (per-user installer, no admin UAC)
-- **macOS Desktop + CLI (Apple Silicon):** Download `Nullplane-0.9.1-arm64.dmg` from [GitHub Releases](https://github.com/marselnenaj/nullplane/releases/latest)
+- **Windows Desktop + CLI:** Download `Nullplane-Setup-0.9.2-x64.exe` from [GitHub Releases](https://github.com/marselnenaj/nullplane/releases/latest) (per-user installer, no admin UAC)
+- **macOS Desktop + CLI (Apple Silicon):** Download `Nullplane-0.9.2-arm64.dmg` from [GitHub Releases](https://github.com/marselnenaj/nullplane/releases/latest)
 
 ```sh
 # macOS & Linux CLI (SHA-256 verified)
@@ -92,14 +92,14 @@ nullplane allow host api.stripe.com
 ```
 
 > [!NOTE]
-> **2-Tier Threat Model:** On a developer laptop (`nullplane run` / `protect --all`), Nullplane provides rootless defense against prompt-injected agents, tool rug-pulls, secret leaks, and self-tampering (`~/.claude.json`, `~/.nullplane/`). Against actively hostile shells opening raw TCP sockets directly, pair with OS `nftables`/`pf` or Kubernetes/container network isolation ([`deploy/k8s-sidecar.yaml`](deploy/k8s-sidecar.yaml), [`docs/SAFE_YOLO.md`](docs/SAFE_YOLO.md)).
+> **Threat Model & `--sandbox`:** Without `--sandbox`, `nullplane run` / `protect --all` provides rootless defense against prompt-injected agents, tool rug-pulls, secret leaks, and self-tampering (`~/.claude.json`, `~/.nullplane/`). Add **`--sandbox`** for kernel-enforced containment on Linux (`bwrap` `--unshare-all --disable-userns`, default-deny `$HOME`, ephemeral `.git` & agent state overlays) and macOS (`sandbox-exec` default-deny network, Mach IPC, `$HOME` reads, and `launchctl`), blocking raw TCP/IMDS bypasses and host persistence with zero auto-deletion of user files. Because Nullplane ships zero MITM CA certificates, payload bodies inside allowed HTTPS APIs are not inspected (use `--preset strict` to restrict egress to model APIs only). See [`docs/SAFE_YOLO.md`](docs/SAFE_YOLO.md) and [`deploy/k8s-sidecar.yaml`](deploy/k8s-sidecar.yaml) for full OS caveats and container/sidecar deployment.
 
 <details>
 <summary>GitHub Actions PR Gate (SARIF 2.1.0), Kubernetes Sidecar & standalone Shadow -> Enforce</summary>
 
 ```yaml
 - name: Scan MCP & AI Agent Configs
-  uses: marselnenaj/nullplane@v0.9.1
+  uses: marselnenaj/nullplane@v0.9.2
   with:
     path: '.'
     fail-on: 'high'
@@ -141,7 +141,7 @@ Measured locally on Linux x86_64 (`--release`, `0` external crates, `#![forbid(u
 | **Google A2A** | `a2a-proxy` | Agent Card SHA-256 TOFU, outbound/B64 SSRF & DLP, CaMeL context | `17.34 µs` | `166.4 µs` *(new TCP)* | `5,451/s` |
 | **HTTPS / TLS-SNI** | `egress` | 1.9 KB PQ ClientHello SNI match, ECH block, resolve-once pinned-IP SSRF | `0.15 µs` | `103.0 µs` *(new TCP+PQ)* | `8,508/s` |
 
-Verified locally (`v0.9.1`): **353+ Rust tests** (`333` unit + `4` FIPS 180-4 / PROXYv2 offload / PQ-SNI conformance + `16` live 7-protocol TCP/stdio torture suites + `23` live Linux kernel escape vectors + live Apple Silicon Seatbelt test), **10 npm** wrapper tests, **7 Kani bounded proofs** (HTTP/1.1 smuggling, TLS `ClientHello` SNI & PROXYv2 in [`src/proofs.rs`](src/proofs.rs)), **18,000+ fuzzed inputs/run**, and **5,928+ PostgreSQL 16 soak queries (`0 FP`)**.
+Verified in CI (`v0.9.2`): **356+ Rust tests** (`335` unit + `4` FIPS 180-4 / PROXYv2 offload / PQ-SNI conformance + `16` live 7-protocol TCP/stdio torture suites + live Linux `bwrap` kernel escape suite [`tests/sandbox_linux.rs`](tests/sandbox_linux.rs) + live Apple Silicon macOS Seatbelt escape test), **10 npm** wrapper tests, **7 Kani bounded proofs** (HTTP/1.1 smuggling, TLS `ClientHello` SNI & PROXYv2 in [`src/proofs.rs`](src/proofs.rs)), **18,000+ fuzzed inputs/run**, and **5,928+ PostgreSQL 16 soak queries (`0 FP`)**.
 
 ```sh
 # Reproduce Tier-1 (in-process 4-payload corpus) and Tier-2 (live 127.0.0.1 TCP direct vs proxy)

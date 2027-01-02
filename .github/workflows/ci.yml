@@ -108,8 +108,19 @@ jobs:
         with:
           node-version: '22'
 
+      - name: Install bubblewrap for Live Linux Kernel Sandbox Tests (Ubuntu)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          bwrap --version
+
       - name: Run Full Offline Test Suite (Debug + Release O(N) Budgets)
         shell: bash
+        env:
+          NULLPLANE_REQUIRE_LIVE_SANDBOX_TEST: ${{ runner.os == 'Linux' && '1' || '0' }}
         run: |
           cargo test --offline -j 4
           cargo test --release --offline -j 4
@@ -165,7 +176,7 @@ jobs:
           pwsh -NoProfile -File deploy/install.ps1 -DryRun
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          pwsh -NoProfile -File deploy/install.ps1 -Version v0.9.1 -Prefix (Join-Path $env:TEMP "nullplane-dryrun-test") -DryRun
+          pwsh -NoProfile -File deploy/install.ps1 -Version v0.9.2 -Prefix (Join-Path $env:TEMP "nullplane-dryrun-test") -DryRun
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           pwsh -NoProfile -File deploy/install.ps1 -Version "../evil" -DryRun

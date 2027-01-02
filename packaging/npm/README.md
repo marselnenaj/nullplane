@@ -41,7 +41,7 @@ npx nullplane --wrapper-dry-run
 
 ## Environment Variables
 
-- `NULLPLANE_VERSION`: pin a specific release tag (default: package version, e.g. `v0.9.1`).
+- `NULLPLANE_VERSION`: pin a specific release tag (default: package version, e.g. `v0.9.2`).
 - `NULLPLANE_CACHE_DIR`: override the local binary cache directory (defaults to `~/.cache/nullplane` on Unix or `%LOCALAPPDATA%\Nullplane\cache` on Windows).
 - `NULLPLANE_BIN`: execute an existing local `nullplane` binary directly instead of downloading.
 

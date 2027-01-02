@@ -20,6 +20,9 @@ const VIBE_DOMAINS: &[&str] = &[
     "api.anthropic.com",
     "api.openai.com",
     "generativelanguage.googleapis.com",
+    "oauth2.googleapis.com",
+    "cloudcode-pa.googleapis.com",
+    "cloudaicompanion.googleapis.com",
     "api.x.ai",
     "claude.ai",
     "console.anthropic.com",
@@ -286,6 +289,8 @@ const SANDBOX_RO_HOME_PATHS: &[&str] = &[
     ".nvm",
     ".fnm",
     ".cargo/bin",
+    ".cargo/registry",
+    ".cargo/git",
     ".rustup",
     ".bun",
     ".volta",
@@ -479,7 +484,7 @@ pub fn run_usage_line() -> &'static str {
 
 fn print_run_help() {
     println!(
-        "nullplane v{} - One-Command Safe YOLO Mode Agent Shield\nUsage:\n{}\n\nOptions:\n  --preset vibe|strict|readonly  Security preset (default: vibe)\n  --mode enforce|shadow          Enforcement mode (default: enforce)\n  --allow-host <domain>          Additional allowed egress domain (repeatable)\n  --deny-host <domain>           Explicitly denied egress domain, overrides allowlist (repeatable)\n  --audit-log <path>             Audit JSONL path (default: ~/.nullplane/audit.jsonl)\n  --no-egress                    Disable local HTTPS/HTTP egress proxy\n  --no-db                        Disable automatic DB URL interception\n  --allow-unproxied-db           Warn instead of failing closed on TLS/multi-host/raw DB env vars\n  --allow-ech                    Allow TLS 1.3 ECH extensions through egress proxy (default: blocked)\n  --allow-telemetry              Disable automatic telemetry opt-out env vars & telemetry host denylist\n  --sandbox                      Kernel-enforced default-deny FS, netns, PID, IPC & socket isolation (Linux bwrap --ro-bind / / --tmpfs /run --tmpfs $HOME --tmp-overlay agent state --unshare-all --new-session --cap-drop ALL --disable-userns / macOS Seatbelt default-deny writes & $HOME reads + deny network*)\n  --rw-path <path>               Additional writable directory/file inside --sandbox (repeatable; implies --sandbox)\n  --pass-env <VAR>               Allow a normally scrubbed credential env var into --sandbox (repeatable)\n  --hide-secrets                 OS-cloak .env/.env.* (keeping .env.example readable) & ~/.ssh, ~/.aws, ~/.kube, ~/.netrc, ~/.npmrc (Linux bwrap / macOS Seatbelt)\n  --hide-path <path>             Additional file or directory to OS-cloak (repeatable; implies --hide-secrets)\n  --timeout-secs <1..=3600>      Egress tunnel idle timeout in seconds (default: 300)\n  --dry-run                      Print resolved shield plan without executing child\n  -h, --help                     Show this help message\n\nThreat Model:\n  Default mode sets local proxy env vars (HTTPS_PROXY/HTTP_PROXY/NODE_USE_ENV_PROXY/npm/cargo) for standard clients.\n  With --sandbox, the OS kernel enforces default-deny FS (RO OS, empty /run & $HOME, ephemeral overlay on agent state, RW only $PWD), blocks direct network/IMDS/raw-socket bypasses, D-Bus/Hyprland/Docker/XPC escapes, ~/.bashrc & .git/hooks persistence, pkill, TIOCSTI, and .env reads.",
+        "nullplane v{} - One-Command Safe YOLO Mode Agent Shield\nUsage:\n{}\n\nOptions:\n  --preset vibe|strict|readonly  Security preset (default: vibe)\n  --mode enforce|shadow          Enforcement mode (default: enforce)\n  --allow-host <domain>          Additional allowed egress domain (repeatable)\n  --deny-host <domain>           Explicitly denied egress domain, overrides allowlist (repeatable)\n  --audit-log <path|none>        Audit JSONL path (default: ~/.nullplane/audit.jsonl; 'none' disables)\n  --no-egress                    Disable local HTTPS/HTTP egress proxy\n  --no-db                        Disable automatic DB URL interception\n  --allow-unproxied-db           Warn instead of failing closed on TLS/multi-host/raw DB env vars\n  --allow-ech                    Allow TLS 1.3 ECH extensions through egress proxy (default: blocked)\n  --allow-telemetry              Disable automatic telemetry opt-out env vars & telemetry host denylist\n  --sandbox                      Kernel-enforced default-deny FS, netns, PID, IPC & socket isolation (Linux bwrap --ro-bind / / --tmpfs /run --tmpfs $HOME --tmp-overlay agent state --unshare-all --new-session --cap-drop ALL --disable-userns / macOS Seatbelt default-deny writes & $HOME reads + deny network*)\n  --rw-path <path>               Additional writable directory/file inside --sandbox (repeatable; implies --sandbox)\n  --pass-env <VAR>               Allow a normally scrubbed credential env var into --sandbox (repeatable)\n  --hide-secrets                 OS-cloak .env/.env.* (keeping .env.example readable) & ~/.ssh, ~/.aws, ~/.kube, ~/.netrc, ~/.npmrc (Linux bwrap / macOS Seatbelt)\n  --hide-path <path>             Additional file or directory to OS-cloak (repeatable; implies --hide-secrets)\n  --timeout-secs <1..=3600>      Egress tunnel idle timeout in seconds (default: 300)\n  --dry-run                      Print resolved shield plan without executing child\n  -h, --help                     Show this help message\n\nThreat Model:\n  Default mode sets local proxy env vars (HTTPS_PROXY/HTTP_PROXY/NODE_USE_ENV_PROXY/npm/cargo) for standard clients.\n  With --sandbox, the OS kernel enforces default-deny FS (RO OS, empty /run & $HOME, ephemeral overlay on agent state, RW only $PWD), blocks direct network/IMDS/raw-socket bypasses, D-Bus/Hyprland/Docker/XPC escapes, ~/.bashrc & .git/hooks persistence, pkill, TIOCSTI, and .env reads.",
         env!("CARGO_PKG_VERSION"),
         run_usage_line()
     );
@@ -548,7 +553,11 @@ pub fn parse_run_args(args: &[String]) -> Result<Option<RunConfig>, String> {
             if audit_log_explicit { return Err("duplicate --audit-log flag".into()); }
             let v = take_flag_val(args, &mut i, "--audit-log")?;
             if v.is_empty() || v.starts_with('-') { return Err(format!("invalid --audit-log '{v}'")); }
-            audit_log = Some(PathBuf::from(v));
+            if v.eq_ignore_ascii_case("none") || v.eq_ignore_ascii_case("off") {
+                audit_log = None;
+            } else {
+                audit_log = Some(PathBuf::from(v));
+            }
             audit_log_explicit = true;
         } else if a == "--timeout-secs" || a.starts_with("--timeout-secs=") {
             if timeout_seen { return Err("duplicate --timeout-secs flag".into()); }
@@ -1966,21 +1975,47 @@ fn strip_trailing_sep(p: PathBuf) -> PathBuf {
 }
 
 #[cfg(unix)]
+fn is_bulk_non_ipc_dir_name(name: &std::ffi::OsStr) -> bool {
+    matches!(
+        name.to_str(),
+        Some(
+            "node_modules"
+                | ".git"
+                | "brain"
+                | "file-history"
+                | "sessions"
+                | "projects"
+                | "conversations"
+                | "cache"
+                | "Cache"
+                | "caches"
+                | "logs"
+                | "store"
+                | ".pnpm-store"
+                | "toolchains"
+                | "downloads"
+                | "registry"
+                | "tmp"
+        )
+    )
+}
+
+#[cfg(unix)]
 fn walk_host_unix_sockets_bfs(
     src_root: &Path,
     dest_root: &Path,
+    max_depth: usize,
     out: &mut Vec<PathBuf>,
 ) -> bool {
     use std::collections::VecDeque;
     use std::os::unix::fs::FileTypeExt;
-    const MAX_DEPTH: usize = 8;
     const MAX_ENTRIES_PER_ROOT: usize = 65_536;
     let mut visited = 0usize;
     let mut truncated = false;
     let mut queue: VecDeque<(PathBuf, PathBuf, usize)> = VecDeque::new();
     queue.push_back((src_root.to_path_buf(), dest_root.to_path_buf(), 0));
     while let Some((cur_src, cur_dest, depth)) = queue.pop_front() {
-        if depth > MAX_DEPTH {
+        if depth > max_depth {
             continue;
         }
         let Ok(rd) = std::fs::read_dir(&cur_src) else {
@@ -2006,7 +2041,7 @@ fn walk_host_unix_sockets_bfs(
                         push_unique_path(out, canon);
                     }
                 }
-            } else if ft.is_dir() && depth < MAX_DEPTH {
+            } else if ft.is_dir() && depth < max_depth && !is_bulk_non_ipc_dir_name(&name) {
                 queue.push_back((next_src, next_dest, depth + 1));
             }
         }
@@ -2190,14 +2225,19 @@ pub fn discover_sandbox_fs_layout(
         #[cfg(unix)]
         {
             let mut found: Vec<PathBuf> = Vec::new();
-            for (src, dest) in rw_agent_dirs.iter().chain(ro_toolchains.iter()) {
+            for (src, dest) in &rw_agent_dirs {
                 if std::fs::metadata(src).is_ok_and(|m| m.is_dir()) {
-                    if walk_host_unix_sockets_bfs(src, dest, &mut found) {
+                    if walk_host_unix_sockets_bfs(src, dest, 4, &mut found) {
                         eprintln!(
                             "[nullplane run] WARNING: Unix socket scan in '{}' hit entry bound (65536); shallow IPC sockets were prioritized via BFS.",
                             dest.display()
                         );
                     }
+                }
+            }
+            for (src, dest) in &ro_toolchains {
+                if std::fs::metadata(src).is_ok_and(|m| m.is_dir()) {
+                    let _ = walk_host_unix_sockets_bfs(src, dest, 1, &mut found);
                 }
             }
             for sock in &found {
@@ -4015,14 +4055,17 @@ pub fn run_cli(args: &[String]) -> Result<i32, String> {
                     .map_err(|e| format!("locate current nullplane binary for --sandbox bridge: {e}"))?;
                 let self_exe_canon = std::fs::canonicalize(&self_exe).unwrap_or(self_exe);
                 let bridge = start_host_sandbox_unix_bridge(&proxy_ports, cfg.timeout_secs)?;
-                let mut layout = preflight_layout.unwrap_or(discover_sandbox_fs_layout(
-                    cwd.as_deref(),
-                    home.as_deref(),
-                    &cfg.rw_paths,
-                    Some(&self_exe_canon),
-                    Some(&bridge.dir),
-                    cfg.audit_log.as_deref(),
-                )?);
+                let mut layout = match preflight_layout {
+                    Some(l) => l,
+                    None => discover_sandbox_fs_layout(
+                        cwd.as_deref(),
+                        home.as_deref(),
+                        &cfg.rw_paths,
+                        Some(&self_exe_canon),
+                        Some(&bridge.dir),
+                        cfg.audit_log.as_deref(),
+                    )?,
+                };
                 layout.bridge_dir = Some(bridge.dir.clone());
                 // Stage ephemeral 0600 copies of single-file agent configs (e.g. ~/.claude.json)
                 // so the sandboxed agent can update runtime state without poisoning host mcpServers!
@@ -4030,6 +4073,10 @@ pub fn run_cli(args: &[String]) -> Result<i32, String> {
                 if !caps.tmp_overlay && !layout.rw_agent_dirs.is_empty() {
                     eprintln!(
                         "[nullplane run] NOTE: bubblewrap lacks --tmp-overlay (upgrade to bwrap >= 0.8.0); mounting agent config dirs read-only to prevent host persistence."
+                    );
+                } else if caps.tmp_overlay {
+                    eprintln!(
+                        "[nullplane run] sandbox active: workspace RW; .git & agent state (~/.claude, ~/.codex, ~/.gemini) run in ephemeral overlay (commits & OAuth token rotations reset on exit)."
                     );
                 }
                 if !layout.rw_agent_files.is_empty() {
@@ -5330,6 +5377,62 @@ mod tests {
             );
         }
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_v092_gemini_oauth_domains_and_audit_log_none() {
+        assert!(VIBE_DOMAINS.contains(&"oauth2.googleapis.com"));
+        assert!(VIBE_DOMAINS.contains(&"cloudcode-pa.googleapis.com"));
+        assert!(VIBE_DOMAINS.contains(&"cloudaicompanion.googleapis.com"));
+        // Telemetry hosts must STILL stay denied by default even with Gemini OAuth allowed
+        assert!(DEFAULT_TELEMETRY_DENY_DOMAINS.contains(&"play.googleapis.com"));
+        assert!(DEFAULT_TELEMETRY_DENY_DOMAINS.contains(&"firebaselogging-pa.googleapis.com"));
+
+        // `--audit-log none` and `--audit-log off` disable audit logging without creating ./none
+        for token in ["none", "NONE", "off"] {
+            let args = vec![
+                "--audit-log".to_string(),
+                token.to_string(),
+                "--".to_string(),
+                "echo".to_string(),
+                "ok".to_string(),
+            ];
+            let cfg = parse_run_args(&args).unwrap().unwrap();
+            assert!(cfg.audit_log.is_none(), "expected None for --audit-log {token}");
+            assert!(cfg.audit_log_explicit);
+        }
+
+        // Cargo cache dirs are RO-mounted while keeping ~/.cargo/credentials.toml hidden
+        assert!(SANDBOX_RO_HOME_PATHS.contains(&".cargo/registry"));
+        assert!(SANDBOX_RO_HOME_PATHS.contains(&".cargo/git"));
+        assert!(!SANDBOX_RO_HOME_PATHS.contains(&".cargo"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_v092_bfs_socket_scan_skips_bulk_dirs_and_catches_shallow_ipc() {
+        use std::os::unix::net::UnixListener;
+        let base = std::env::temp_dir().join(format!("np-bfs-skip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("ipc")).unwrap();
+        std::fs::create_dir_all(base.join("brain/nested")).unwrap();
+        std::fs::create_dir_all(base.join("node_modules/pkg")).unwrap();
+        let sock_path = base.join("ipc/live.sock");
+        let _listener = UnixListener::bind(&sock_path).unwrap();
+        // Dummy files in skipped bulk dirs should not slow down or truncate the scan
+        std::fs::write(base.join("brain/nested/a.txt"), "x").unwrap();
+        std::fs::write(base.join("node_modules/pkg/b.txt"), "y").unwrap();
+
+        let mut found = Vec::new();
+        let truncated = walk_host_unix_sockets_bfs(&base, &base, 4, &mut found);
+        assert!(!truncated);
+        assert!(
+            found.iter().any(|p| p == &sock_path),
+            "expected shallow IPC socket {} in {:?}",
+            sock_path.display(),
+            found
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 }

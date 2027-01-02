@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.22)
 
 project(nullplane-desktop
-    VERSION 0.9.1
+    VERSION 0.9.2
     DESCRIPTION "Nullplane Desktop - Local Agent Egress Firewall"
     LANGUAGES CXX
 )

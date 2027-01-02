@@ -4,7 +4,7 @@
 # Usage:
 #   curl -fsSL https://nullplane.dev/install.sh | sh
 #   curl -fsSL https://raw.githubusercontent.com/marselnenaj/nullplane/main/deploy/install.sh | sh
-#   sh deploy/install.sh [--version v0.9.1] [--prefix /usr/local/bin] [--dry-run]
+#   sh deploy/install.sh [--version v0.9.2] [--prefix /usr/local/bin] [--dry-run]
 #
 # Security guarantees:
 #   - Strictly POSIX sh (`dash`/`sh`/`bash`/`zsh` compatible - no bashisms)
@@ -14,7 +14,7 @@
 
 set -eu
 
-VERSION="${NULLPLANE_VERSION:-v0.9.1}"
+VERSION="${NULLPLANE_VERSION:-v0.9.2}"
 PREFIX=""
 DRY_RUN=0
 
@@ -25,7 +25,7 @@ Usage:
   install.sh [--version <vX.Y.Z>] [--prefix <dir>] [--dry-run] [-h|--help]
 
 Options:
-  --version <tag>   Release tag to install (default: v0.9.1)
+  --version <tag>   Release tag to install (default: v0.9.2)
   --prefix <dir>    Install directory (default: /usr/local/bin if writable, else ~/.local/bin)
   --dry-run         Validate OS, architecture, URLs, and target directory without downloading or installing
   -h, --help        Show this help message

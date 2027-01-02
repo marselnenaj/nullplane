@@ -20,7 +20,7 @@ Nullplane is a single `4.0 MiB` (`4,192,528 B`) zero-dependency Rust binary (`#!
    - **HTTPS CONNECT / TLS-SNI (`src/egress.rs`, `deploy/k8s-sidecar.yaml`):** Pre-DNS enforce short-circuit, resolve-once pinned-IP dialing blocking IPv4/IPv6 SSRF/IMDS/Azure WireServer `168.63.129.16`/NAT64/Teredo/SRv6/6to4/ULA, 64-record / 16.7 KiB PQ `X25519MLKEM768` fragmented TLS `ClientHello` SNI == `CONNECT` anti-domain-fronting, Happy-Eyeballs dialing, active-stream-safe relay, and default RFC 9849 ECH (`0xfe0d`) blocking with TLS fatal alerts and zero MITM CA certificates.
 4. **Tamper-Evident Local Receipts (`src/audit.rs`):** Every verdict appends a SHA-256 hash-chained JSONL receipt verifiable offline via `nullplane verify-audit`.
 
-## Verification Suite (`v0.9.1`)
+## Verification Suite (`v0.9.2`)
 
 | Verification Layer | Ground Truth | Command |
 | :--- | :--- | :--- |
